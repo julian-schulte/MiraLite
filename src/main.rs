@@ -1,6 +1,7 @@
 mod autostart;
 mod config;
 mod device;
+mod editor;
 mod i18n;
 mod plugins;
 mod renderer;
@@ -8,10 +9,10 @@ mod tray;
 mod ui;
 
 use anyhow::Result;
-use config::{AppConfig, DashboardView};
+use config::{AppConfig, ImageFit, WidgetKind};
 use device::{ConnectionStatus, D69Device};
 use image::RgbaImage;
-use plugins::background::BackgroundSource;
+use plugins::background::{BackgroundSource, WidgetImageStore};
 use plugins::bambulab::{run_bambu_loop, BambuState};
 use plugins::clock::ClockState;
 use plugins::media::{poll_media, MediaState};
@@ -83,7 +84,7 @@ fn main() -> Result<()> {
     let (wow_tx, wow_rx) = watch::channel(WowState::default());
     let preview: Arc<Mutex<Option<RgbaImage>>> = Arc::new(Mutex::new(None));
     let status: Arc<Mutex<ConnectionStatus>> = Arc::new(Mutex::new(ConnectionStatus::default()));
-    let active_view_live: Arc<Mutex<DashboardView>> = Arc::new(Mutex::new(config.dashboard.active_view));
+    let active_page_live: Arc<Mutex<u64>> = Arc::new(Mutex::new(config.editor.active_page_id));
     let carousel_skip = Arc::new(AtomicU64::new(0));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -189,7 +190,7 @@ fn main() -> Result<()> {
     // Dedicated render + HID output thread
     let preview_w = Arc::clone(&preview);
     let status_w = Arc::clone(&status);
-    let active_view_w = Arc::clone(&active_view_live);
+    let active_page_w = Arc::clone(&active_page_live);
     let skip_w = Arc::clone(&carousel_skip);
     let cfg_r = config_rx.clone();
     std::thread::spawn(move || {
@@ -201,7 +202,7 @@ fn main() -> Result<()> {
             wow_rx,
             preview_w,
             status_w,
-            active_view_w,
+            active_page_w,
             skip_w,
         );
     });
@@ -222,8 +223,8 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 740.0])
-            .with_min_inner_size([860.0, 600.0])
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([980.0, 620.0])
             .with_visible(!start_minimized)
             .with_title("MiraLite")
             .with_icon(Arc::new(egui::IconData {
@@ -259,7 +260,7 @@ fn main() -> Result<()> {
                 weather_tx.subscribe(),
                 bambu_rx_for_ui(&bambu_tx),
                 wow_tx.subscribe(),
-                active_view_live,
+                active_page_live,
                 carousel_skip,
                 allow_exit_ui,
                 tray_handle,
@@ -366,12 +367,13 @@ fn render_and_send_loop(
     wow_rx: watch::Receiver<WowState>,
     preview: Arc<Mutex<Option<RgbaImage>>>,
     status: Arc<Mutex<ConnectionStatus>>,
-    active_view_live: Arc<Mutex<DashboardView>>,
+    active_page_live: Arc<Mutex<u64>>,
     carousel_skip: Arc<AtomicU64>,
 ) {
     let renderer = DashboardRenderer::new();
     let mut sysmon = SysmonCollector::new();
     let mut bg = BackgroundSource::default();
+    let mut widget_images = WidgetImageStore::default();
     let mut dev: Option<D69Device> = None;
     let mut last_reconnect = Instant::now() - Duration::from_secs(10);
     let mut last_brightness: Option<u8> = None;
@@ -382,50 +384,70 @@ fn render_and_send_loop(
     let mut last_skip_seen = carousel_skip.load(Ordering::Relaxed);
 
     loop {
-        let cfg = cfg_rx.borrow().clone();
+        let mut cfg = cfg_rx.borrow().clone();
+        cfg.editor.ensure_pages(cfg.bambulab.enabled);
         let (cw, ch) = cfg.device.orientation.canvas_size();
         bg.ensure_loaded(cfg.background.image_path.as_deref(), cw, ch);
 
-        let (view_to_render, indicator) = if cfg.dashboard.carousel_enabled {
-            let mut views: Vec<DashboardView> = cfg
-                .dashboard
-                .carousel_views
+        let (page_to_render, indicator) = if cfg.dashboard.carousel_enabled {
+            let mut eligible: Vec<usize> = cfg
+                .editor
+                .pages
                 .iter()
-                .copied()
-                .filter(|v| v.is_available(&cfg))
+                .enumerate()
+                .filter(|(_, p)| p.in_carousel && p.is_available(&cfg))
+                .map(|(i, _)| i)
                 .collect();
-            if views.is_empty() {
-                views.push(DashboardView::Overview);
+            if eligible.is_empty() {
+                eligible.push(0);
             }
-            if carousel_index >= views.len() {
+            if carousel_index >= eligible.len() {
                 carousel_index = 0;
             }
             let skip_now = carousel_skip.load(Ordering::Relaxed);
             if skip_now != last_skip_seen {
                 last_skip_seen = skip_now;
-                carousel_index = (carousel_index + 1) % views.len();
+                carousel_index = (carousel_index + 1) % eligible.len();
                 last_carousel_switch = Instant::now();
-            } else if views.len() > 1
+            } else if eligible.len() > 1
                 && last_carousel_switch.elapsed()
                     >= Duration::from_secs(cfg.dashboard.carousel_interval_secs.max(3))
             {
-                carousel_index = (carousel_index + 1) % views.len();
+                carousel_index = (carousel_index + 1) % eligible.len();
                 last_carousel_switch = Instant::now();
             }
-            (views[carousel_index], Some((carousel_index, views.len())))
+            let page = cfg.editor.pages[eligible[carousel_index]].clone();
+            (page, Some((carousel_index, eligible.len())))
         } else {
             last_carousel_switch = Instant::now();
-            let v = if cfg.dashboard.active_view.is_available(&cfg) {
-                cfg.dashboard.active_view
-            } else {
-                DashboardView::Overview
-            };
-            (v, None)
+            (cfg.editor.active_page().clone(), None)
         };
 
-        if let Ok(mut v) = active_view_live.lock() {
-            *v = view_to_render;
+        if let Ok(mut id_guard) = active_page_live.lock() {
+            *id_guard = page_to_render.id;
         }
+
+        // Resolve static images and animated GIF frames for all Image widgets on this page
+        let mut widget_frames = std::collections::HashMap::new();
+        let mut used_keys = std::collections::HashSet::new();
+        let (cols, rows) = editor::grid_dims(cfg.device.orientation);
+        let cell_w = (cw as f32 - 20.0) / cols as f32;
+        let cell_h = (ch as f32 - 20.0) / rows as f32;
+        for inst in page_to_render.widgets_for(cfg.device.orientation) {
+            if inst.kind == WidgetKind::Image {
+                if let Some(path) = &inst.image_path {
+                    let iw = ((inst.w as f32 * cell_w).round() as u32).saturating_sub(2).max(1);
+                    let ih = ((inst.h as f32 * cell_h).round() as u32).saturating_sub(2).max(1);
+                    let contain = inst.image_fit == ImageFit::Contain;
+                    if let Some(frame) =
+                        widget_images.resolve_frame(path, iw, ih, contain, &mut used_keys)
+                    {
+                        widget_frames.insert(inst.id, frame);
+                    }
+                }
+            }
+        }
+        widget_images.retain_only(&used_keys);
 
         let snap = if cfg.general.demo_mode {
             build_demo_snapshot(&cfg, sysmon.sample())
@@ -440,7 +462,14 @@ fn render_and_send_loop(
             }
         };
 
-        let canvas = renderer.render_canvas(&cfg, &snap, bg.current_frame(), view_to_render, indicator);
+        let canvas = renderer.render_page(
+            &cfg,
+            &snap,
+            bg.current_frame(),
+            &page_to_render,
+            &widget_frames,
+            indicator,
+        );
         if let Ok(mut guard) = preview.lock() {
             *guard = Some(canvas.clone());
         }
@@ -854,31 +883,37 @@ fn run_render_preview(cfg: &AppConfig, out_dir: &str) -> Result<()> {
     let mut demo_cfg = cfg.clone();
     demo_cfg.bambulab.enabled = true;
     demo_cfg.wow.enabled = true;
+    demo_cfg.editor.pages = editor::default_pages(true);
     let mut sysmon = SysmonCollector::new();
     let snap = build_demo_snapshot(&demo_cfg, sysmon.sample());
     let renderer = DashboardRenderer::new();
+    let empty_frames = std::collections::HashMap::new();
 
-    for (idx, view) in DashboardView::ALL.into_iter().enumerate() {
-        let img = renderer.render_canvas(&demo_cfg, &snap, None, view, Some((idx, DashboardView::ALL.len())));
-        let file = std::path::Path::new(out_dir).join(format!("{idx}_{view:?}.png"));
+    for (idx, page) in demo_cfg.editor.pages.iter().enumerate() {
+        let img = renderer.render_page(
+            &demo_cfg,
+            &snap,
+            None,
+            page,
+            &empty_frames,
+            Some((idx, demo_cfg.editor.pages.len())),
+        );
+        let file = std::path::Path::new(out_dir).join(format!("page_{}_{}.png", page.id, idx));
         img.save(&file)?;
         println!("Saved {}", file.display());
     }
-    // Also render adaptive 2-column Overview (Bambu disabled)
-    let mut no_bambu_cfg = demo_cfg.clone();
-    no_bambu_cfg.bambulab.enabled = false;
-    let img2 = renderer.render_canvas(&no_bambu_cfg, &snap, None, DashboardView::Overview, Some((0, 4)));
-    let file2 = std::path::Path::new(out_dir).join("overview_2col.png");
-    img2.save(&file2)?;
-    println!("Saved {}", file2.display());
 
-    // Also render Portrait 480x1280 Overview to verify vertical rhythm
-    let mut portrait_cfg = demo_cfg.clone();
-    portrait_cfg.device.orientation = config::Orientation::Portrait;
-    let img_p = renderer.render_canvas(&portrait_cfg, &snap, None, DashboardView::Overview, Some((0, 6)));
-    let file_p = std::path::Path::new(out_dir).join("overview_portrait.png");
-    img_p.save(&file_p)?;
-    println!("Saved {}", file_p.display());
+    // Custom page demo with Image/GIF widget + Clock + Weather
+    let mut custom = editor::new_custom_page(99, "Custom Demo".to_string());
+    custom.landscape_widgets = vec![
+        config::WidgetInstance::new(1, WidgetKind::Clock, 0, 0, 5, 2),
+        config::WidgetInstance::new(2, WidgetKind::Weather, 0, 2, 5, 2),
+        config::WidgetInstance::new(3, WidgetKind::Image, 5, 0, 7, 4),
+    ];
+    let img_c = renderer.render_page(&demo_cfg, &snap, None, &custom, &empty_frames, Some((0, 2)));
+    let file_c = std::path::Path::new(out_dir).join("custom_with_image.png");
+    img_c.save(&file_c)?;
+    println!("Saved {}", file_c.display());
     Ok(())
 }
 

@@ -1,6 +1,7 @@
 use crate::autostart;
-use crate::config::{AppConfig, DashboardView, Orientation};
+use crate::config::{AppConfig, ImageFit, Orientation, WidgetInstance, WidgetKind};
 use crate::device::ConnectionStatus;
+use crate::editor::{self, ResizeEdge};
 use crate::i18n::{self, Language};
 use crate::plugins::bambulab::BambuState;
 use crate::plugins::weather::WeatherState;
@@ -51,8 +52,29 @@ enum NavIcon {
     Power,
 }
 
+#[derive(Debug, Clone)]
+enum EditorDrag {
+    FromLibrary {
+        kind: WidgetKind,
+    },
+    Move {
+        id: u64,
+        orig_rect: (u8, u8, u8, u8),
+        grab_col_off: i32,
+        grab_row_off: i32,
+        snapshot_before: Vec<WidgetInstance>,
+        moved: bool,
+    },
+    Resize {
+        id: u64,
+        edge: ResizeEdge,
+        orig_rect: (u8, u8, u8, u8),
+        snapshot_before: Vec<WidgetInstance>,
+        resized: bool,
+    },
+}
+
 pub fn configure_theme(ctx: &egui::Context) {
-    // Load bundled Space Grotesk + JetBrains Mono for consistent cross-platform typography
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "space_grotesk".to_owned(),
@@ -112,7 +134,7 @@ pub fn configure_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(11.0, 6.0);
-    style.spacing.slider_width = 176.0;
+    style.spacing.slider_width = 160.0;
     style.spacing.interact_size = egui::vec2(38.0, 26.0);
     ctx.set_style(style);
 }
@@ -127,7 +149,7 @@ pub struct MiraApp {
     weather: watch::Receiver<WeatherState>,
     bambu: watch::Receiver<BambuState>,
     wow: watch::Receiver<WowState>,
-    active_view_live: Arc<Mutex<DashboardView>>,
+    active_page_live: Arc<Mutex<u64>>,
     carousel_skip: Arc<AtomicU64>,
     allow_exit: Arc<AtomicBool>,
     tray: Option<crate::tray::TrayHandle>,
@@ -135,6 +157,12 @@ pub struct MiraApp {
     last_save_ok: Option<Result<(), String>>,
     autostart_notice: Option<(String, bool)>,
     was_minimized: bool,
+    // Live Preview Grid Editor state
+    selected_widget_id: Option<u64>,
+    drag_state: Option<EditorDrag>,
+    undo_stack: Vec<Vec<WidgetInstance>>,
+    last_preview_rect: Option<egui::Rect>,
+    editor_notice: Option<(String, Instant)>,
 }
 
 impl MiraApp {
@@ -147,7 +175,7 @@ impl MiraApp {
         weather: watch::Receiver<WeatherState>,
         bambu: watch::Receiver<BambuState>,
         wow: watch::Receiver<WowState>,
-        active_view_live: Arc<Mutex<DashboardView>>,
+        active_page_live: Arc<Mutex<u64>>,
         carousel_skip: Arc<AtomicU64>,
         allow_exit: Arc<AtomicBool>,
         tray: Option<crate::tray::TrayHandle>,
@@ -162,7 +190,7 @@ impl MiraApp {
             weather,
             bambu,
             wow,
-            active_view_live,
+            active_page_live,
             carousel_skip,
             allow_exit,
             tray,
@@ -170,6 +198,11 @@ impl MiraApp {
             last_save_ok: None,
             autostart_notice: None,
             was_minimized: false,
+            selected_widget_id: None,
+            drag_state: None,
+            undo_stack: Vec::new(),
+            last_preview_rect: None,
+            editor_notice: None,
         }
     }
 
@@ -222,6 +255,145 @@ impl MiraApp {
             }
         }
     }
+
+    fn push_undo_snapshot(&mut self, snapshot: Vec<WidgetInstance>) {
+        if self.undo_stack.len() >= 25 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot);
+    }
+
+    fn undo_layout(&mut self) {
+        let ori = self.config.device.orientation;
+        if let Some(prev) = self.undo_stack.pop() {
+            *self.config.editor.active_page_mut().widgets_for_mut(ori) = prev;
+            if let Some(sel) = self.selected_widget_id {
+                if !self
+                    .config
+                    .editor
+                    .active_page()
+                    .widgets_for(ori)
+                    .iter()
+                    .any(|w| w.id == sel)
+                {
+                    self.selected_widget_id = None;
+                }
+            }
+            self.push_config(true);
+        }
+    }
+
+    fn add_widget_at(&mut self, kind: WidgetKind, pref_x: i32, pref_y: i32) {
+        let ori = self.config.device.orientation;
+        let (dw, dh) = kind.default_size(ori);
+        let current = self
+            .config
+            .editor
+            .active_page()
+            .widgets_for(ori)
+            .to_vec();
+        if let Some((x, y, w, h)) =
+            editor::find_best_slot(&current, ori, None, kind, pref_x, pref_y, dw, dh)
+        {
+            self.push_undo_snapshot(current);
+            let widgets = self.config.editor.active_page_mut().widgets_for_mut(ori);
+            let new_id = editor::next_widget_id(widgets);
+            widgets.push(WidgetInstance::new(new_id, kind, x, y, w, h));
+            self.selected_widget_id = Some(new_id);
+            self.config.dashboard.carousel_enabled = false;
+            self.editor_notice = None;
+            self.push_config(true);
+        } else {
+            let msg = i18n::t(self.lang(), "editor.no_space");
+            self.editor_notice = Some((msg, Instant::now()));
+        }
+    }
+
+    fn remove_widget(&mut self, id: u64) {
+        let ori = self.config.device.orientation;
+        let snapshot = self
+            .config
+            .editor
+            .active_page()
+            .widgets_for(ori)
+            .to_vec();
+        let widgets = self.config.editor.active_page_mut().widgets_for_mut(ori);
+        let before = widgets.len();
+        widgets.retain(|w| w.id != id);
+        if widgets.len() != before {
+            self.push_undo_snapshot(snapshot);
+            if self.selected_widget_id == Some(id) {
+                self.selected_widget_id = None;
+            }
+            self.push_config(true);
+        }
+    }
+
+    fn reset_active_page(&mut self) {
+        let ori = self.config.device.orientation;
+        let include_bambu = self.config.bambulab.enabled;
+        let page_id = self.config.editor.active_page_id;
+        let builtin = self.config.editor.active_page().builtin;
+        let snapshot = self
+            .config
+            .editor
+            .active_page()
+            .widgets_for(ori)
+            .to_vec();
+        self.push_undo_snapshot(snapshot);
+
+        if let Some(b) = builtin {
+            let fresh = editor::prebuilt_page(page_id, b, include_bambu);
+            *self.config.editor.active_page_mut().widgets_for_mut(ori) =
+                fresh.widgets_for(ori).to_vec();
+        } else {
+            self.config.editor.active_page_mut().widgets_for_mut(ori).clear();
+        }
+        self.selected_widget_id = None;
+        self.push_config(true);
+    }
+
+    fn create_custom_page(&mut self) {
+        let lang = self.lang();
+        let custom_num = self
+            .config
+            .editor
+            .pages
+            .iter()
+            .filter(|p| p.builtin.is_none())
+            .count()
+            + 1;
+        let n_str = custom_num.to_string();
+        let name = i18n::t_args(lang, "pages.default_custom_name", &[("n", &n_str)]);
+        let new_id = self.config.editor.next_page_id();
+        self.config
+            .editor
+            .pages
+            .push(editor::new_custom_page(new_id, name));
+        self.config.editor.active_page_id = new_id;
+        self.config.dashboard.carousel_enabled = false;
+        self.selected_widget_id = None;
+        self.undo_stack.clear();
+        self.push_config(true);
+    }
+
+    fn delete_custom_page(&mut self, id: u64) {
+        let is_custom = self
+            .config
+            .editor
+            .page_by_id(id)
+            .map_or(false, |p| p.builtin.is_none());
+        if !is_custom {
+            return;
+        }
+        self.config.editor.pages.retain(|p| p.id != id);
+        if self.config.editor.active_page_id == id {
+            self.config.editor.active_page_id = self.config.editor.pages[0].id;
+        }
+        self.selected_widget_id = None;
+        self.undo_stack.clear();
+        self.push_config(true);
+    }
 }
 
 impl eframe::App for MiraApp {
@@ -247,7 +419,32 @@ impl eframe::App for MiraApp {
             }
         }
 
-        ctx.request_repaint_after(Duration::from_millis(350));
+        if let Some((_, ts)) = &self.editor_notice {
+            if ts.elapsed() >= Duration::from_secs(4) {
+                self.editor_notice = None;
+            }
+        }
+
+        // Editor keyboard shortcuts when not typing in a text field
+        if self.active_tab == NavTab::Display && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.selected_widget_id = None;
+                self.drag_state = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            {
+                if let Some(id) = self.selected_widget_id {
+                    self.remove_widget(id);
+                }
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+                self.undo_layout();
+            }
+        }
+
+        // Repaint faster while dragging so snapping feels silky-smooth
+        let repaint_ms = if self.drag_state.is_some() { 16 } else { 300 };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         if let Ok(guard) = self.preview.lock() {
             if let Some(img) = guard.as_ref() {
@@ -271,11 +468,11 @@ impl eframe::App for MiraApp {
         let weather_state = self.weather.borrow().clone();
         let bambu_state = self.bambu.borrow().clone();
         let wow_state = self.wow.borrow().clone();
-        let live_view = self
-            .active_view_live
+        let live_page_id = self
+            .active_page_live
             .lock()
             .map(|v| *v)
-            .unwrap_or(self.config.dashboard.active_view);
+            .unwrap_or(self.config.editor.active_page_id);
 
         // 1. Machined Top Chrome Bar
         egui::TopBottomPanel::top("top_bar")
@@ -288,7 +485,6 @@ impl eframe::App for MiraApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Geometric MiraLite display mark (authored vector)
                     let (mark_rect, _) =
                         ui.allocate_exact_size(egui::vec2(20.0, 12.0), egui::Sense::hover());
                     let p = ui.painter();
@@ -385,9 +581,9 @@ impl eframe::App for MiraApp {
                 });
             });
 
-        // 2. Precision Left Sidebar (no eyebrow kickers, crisp vector icons)
+        // 2. Left Navigation Sidebar
         egui::SidePanel::left("nav_rail")
-            .exact_width(206.0)
+            .exact_width(196.0)
             .resizable(false)
             .frame(
                 egui::Frame::none()
@@ -461,38 +657,872 @@ impl eframe::App for MiraApp {
                 });
             });
 
-        // 3. Main Content Canvas
+        // 3. Right Context Sidebar (Widget Library <-> Widget Inspector) on Display Editor tab
+        if self.active_tab == NavTab::Display {
+            egui::SidePanel::right("editor_sidebar")
+                .exact_width(292.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::none()
+                        .fill(BG_CHROME)
+                        .inner_margin(egui::Margin::symmetric(14.0, 16.0))
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_editor_right_sidebar(
+                                ui,
+                                &weather_state,
+                                &bambu_state,
+                                &wow_state,
+                            );
+                        });
+                });
+        }
+
+        // 4. Main Content Canvas
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(BG_CANVAS)
-                    .inner_margin(egui::Margin::symmetric(26.0, 22.0)),
+                    .inner_margin(egui::Margin::symmetric(22.0, 18.0)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_tab {
-                        NavTab::Display => self.render_display_tab(ui, live_view),
+                        NavTab::Display => self.render_display_tab(ctx, ui, live_page_id),
                         NavTab::Widgets => self.render_widgets_tab(ui, &weather_state),
                         NavTab::Settings => {
                             self.render_settings_tab(ui, &bambu_state, &wow_state)
                         }
                     });
             });
+
+        // 5. Floating Drag Ghost while dragging a widget from the right sidebar
+        self.handle_library_drag_overlay(ctx);
     }
 }
 
 impl MiraApp {
-    fn render_display_tab(&mut self, ui: &mut egui::Ui, live_view: DashboardView) {
+    fn handle_library_drag_overlay(&mut self, ctx: &egui::Context) {
+        let Some(EditorDrag::FromLibrary { kind }) = self.drag_state.clone() else {
+            return;
+        };
+
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let released = ctx.input(|i| i.pointer.primary_released());
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+
+        if let Some(pos) = pointer_pos {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+
+            // Draw floating mini-card following pointer
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("editor_drag_ghost"));
+            let painter = ctx.layer_painter(layer);
+            let ghost_rect = egui::Rect::from_center_size(pos, egui::vec2(150.0, 44.0));
+            painter.rect(
+                ghost_rect,
+                egui::Rounding::same(3.0),
+                egui::Color32::from_rgba_unmultiplied(16, 40, 34, 230),
+                egui::Stroke::new(1.5_f32, ACCENT),
+            );
+            painter.text(
+                ghost_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                kind.label(self.lang()),
+                egui::FontId::proportional(12.5),
+                TEXT_PRIMARY,
+            );
+
+            // Highlight target snap cell if hovering over the live preview
+            if let Some(preview_rect) = self.last_preview_rect {
+                let ori = self.config.device.orientation;
+                let grid_rect = inner_grid_rect(preview_rect, ori);
+                if preview_rect.contains(pos) {
+                    let (cols, rows) = editor::grid_dims(ori);
+                    let cell_w = grid_rect.width() / cols as f32;
+                    let cell_h = grid_rect.height() / rows as f32;
+                    let (dw, dh) = kind.default_size(ori);
+                    let gx = ((pos.x - grid_rect.left()) / cell_w - (dw as f32 * 0.5)).round() as i32;
+                    let gy = ((pos.y - grid_rect.top()) / cell_h - (dh as f32 * 0.5)).round() as i32;
+
+                    let widgets = self.config.editor.active_page().widgets_for(ori);
+                    if let Some((sx, sy, sw, sh)) =
+                        editor::find_best_slot(widgets, ori, None, kind, gx, gy, dw, dh)
+                    {
+                        let snap_r = cell_to_screen(grid_rect, ori, (sx, sy, sw, sh));
+                        painter.rect(
+                            snap_r,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(46, 230, 166, 36),
+                            egui::Stroke::new(2.0_f32, ACCENT),
+                        );
+                        if released {
+                            self.drag_state = None;
+                            self.add_widget_at(kind, gx, gy);
+                            return;
+                        }
+                    } else {
+                        painter.rect(
+                            grid_rect,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(240, 72, 72, 24),
+                            egui::Stroke::new(1.5_f32, STATUS_RED),
+                        );
+                        if released {
+                            let msg = i18n::t(self.lang(), "editor.no_space");
+                            self.editor_notice = Some((msg, Instant::now()));
+                            self.drag_state = None;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        if released || !primary_down {
+            self.drag_state = None;
+        }
+    }
+
+    fn render_editor_right_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        weather_state: &WeatherState,
+        bambu_state: &BambuState,
+        wow_state: &WowState,
+    ) {
+        let ori = self.config.device.orientation;
+        let selected_valid = self.selected_widget_id.filter(|id| {
+            self.config
+                .editor
+                .active_page()
+                .widgets_for(ori)
+                .iter()
+                .any(|w| w.id == *id)
+        });
+        self.selected_widget_id = selected_valid;
+
+        if let Some(sel_id) = selected_valid {
+            self.render_widget_inspector(ui, sel_id, weather_state, bambu_state, wow_state);
+        } else {
+            self.render_widget_library(ui);
+        }
+    }
+
+    fn render_widget_library(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
+        let ori = self.config.device.orientation;
+
+        ui.label(
+            egui::RichText::new(i18n::t(lang, "editor.library_title"))
+                .size(16.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(i18n::t(lang, "editor.library_subtitle"))
+                    .size(11.5)
+                    .color(TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+
+        for kind in WidgetKind::ALL {
+            let (dw, dh) = kind.default_size(ori);
+            let card_w = ui.available_width();
+            let card_h = 94.0;
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click_and_drag());
+            let hovered = response.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+
+            // Plus button area in bottom-right corner
+            let add_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 30.0, rect.bottom() - 28.0),
+                egui::vec2(22.0, 20.0),
+            );
+            let add_hovered = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos().map_or(false, |p| add_rect.contains(p)));
+
+            if response.drag_started() && !add_hovered {
+                self.drag_state = Some(EditorDrag::FromLibrary { kind });
+            } else if response.clicked() && add_hovered {
+                self.add_widget_at(kind, 0, 0);
+            }
+
+            let p = ui.painter();
+            p.rect(
+                rect,
+                egui::Rounding::same(4.0),
+                if hovered { BG_ELEVATED } else { BG_SURFACE },
+                egui::Stroke::new(1.0_f32, if hovered { ACCENT_EDGE } else { BORDER_HAIRLINE }),
+            );
+
+            // Tech Noir mini-preview box inside top of card
+            let preview_box = egui::Rect::from_min_max(
+                rect.min + egui::vec2(8.0, 8.0),
+                egui::pos2(rect.right() - 8.0, rect.top() + 58.0),
+            );
+            draw_widget_mini_preview(p, preview_box, kind);
+
+            // Title + grid size tag + quick add button
+            p.text(
+                egui::pos2(rect.left() + 10.0, rect.bottom() - 18.0),
+                egui::Align2::LEFT_CENTER,
+                kind.label(lang),
+                egui::FontId::proportional(12.5),
+                TEXT_PRIMARY,
+            );
+            p.text(
+                egui::pos2(add_rect.left() - 8.0, rect.bottom() - 18.0),
+                egui::Align2::RIGHT_CENTER,
+                format!("{dw}×{dh}"),
+                egui::FontId::monospace(10.5),
+                TEXT_MUTED,
+            );
+
+            p.rect(
+                add_rect,
+                egui::Rounding::same(2.0),
+                if add_hovered { ACCENT_TINT } else { BG_CHROME },
+                egui::Stroke::new(
+                    1.0_f32,
+                    if add_hovered { ACCENT } else { BORDER_ACTIVE },
+                ),
+            );
+            let ac = add_rect.center();
+            let plus_stroke = egui::Stroke::new(1.4_f32, if add_hovered { ACCENT } else { TEXT_PRIMARY });
+            p.line_segment([egui::pos2(ac.x - 4.0, ac.y), egui::pos2(ac.x + 4.0, ac.y)], plus_stroke);
+            p.line_segment([egui::pos2(ac.x, ac.y - 4.0), egui::pos2(ac.x, ac.y + 4.0)], plus_stroke);
+
+            ui.add_space(6.0);
+        }
+    }
+
+    fn render_widget_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel_id: u64,
+        weather_state: &WeatherState,
+        bambu_state: &BambuState,
+        wow_state: &WowState,
+    ) {
+        let lang = self.lang();
+        let ori = self.config.device.orientation;
+        let (cols, rows) = editor::grid_dims(ori);
+
+        let Some(inst_copy) = self
+            .config
+            .editor
+            .active_page()
+            .widgets_for(ori)
+            .iter()
+            .find(|w| w.id == sel_id)
+            .cloned()
+        else {
+            self.selected_widget_id = None;
+            return;
+        };
+
+        // Back button to return to Widget Library
+        if ui
+            .button(i18n::t(lang, "editor.back_to_library"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.selected_widget_id = None;
+            return;
+        }
+
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(inst_copy.kind.label(lang))
+                .size(16.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(inst_copy.kind.description(lang))
+                    .size(11.5)
+                    .color(TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+
+        ui.add_space(12.0);
+        hairline_divider(ui);
+        ui.add_space(12.0);
+
+        // 1. Position & Size steppers
+        ui.label(
+            egui::RichText::new(i18n::t(lang, "editor.layout_section"))
+                .size(12.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(6.0);
+
+        let (min_w, min_h) = inst_copy.kind.min_size(ori);
+        let mut target_rect = (inst_copy.x, inst_copy.y, inst_copy.w, inst_copy.h);
+        let mut rect_changed = false;
+
+        if let Some(nx) = grid_stepper_row(
+            ui,
+            &i18n::t(lang, "editor.pos_x"),
+            target_rect.0,
+            0,
+            cols.saturating_sub(target_rect.2),
+        ) {
+            target_rect.0 = nx;
+            rect_changed = true;
+        }
+        if let Some(ny) = grid_stepper_row(
+            ui,
+            &i18n::t(lang, "editor.pos_y"),
+            target_rect.1,
+            0,
+            rows.saturating_sub(target_rect.3),
+        ) {
+            target_rect.1 = ny;
+            rect_changed = true;
+        }
+        if let Some(nw) = grid_stepper_row(
+            ui,
+            &i18n::t(lang, "editor.size_w"),
+            target_rect.2,
+            min_w,
+            cols.saturating_sub(target_rect.0),
+        ) {
+            target_rect.2 = nw;
+            rect_changed = true;
+        }
+        if let Some(nh) = grid_stepper_row(
+            ui,
+            &i18n::t(lang, "editor.size_h"),
+            target_rect.3,
+            min_h,
+            rows.saturating_sub(target_rect.1),
+        ) {
+            target_rect.3 = nh;
+            rect_changed = true;
+        }
+
+        if rect_changed {
+            let widgets = self.config.editor.active_page().widgets_for(ori);
+            if editor::can_place(widgets, ori, Some(sel_id), target_rect) {
+                let snap = widgets.to_vec();
+                self.push_undo_snapshot(snap);
+                if let Some(item) = self
+                    .config
+                    .editor
+                    .active_page_mut()
+                    .widgets_for_mut(ori)
+                    .iter_mut()
+                    .find(|w| w.id == sel_id)
+                {
+                    item.x = target_rect.0;
+                    item.y = target_rect.1;
+                    item.w = target_rect.2;
+                    item.h = target_rect.3;
+                }
+                self.push_config(true);
+            }
+        }
+
+        ui.add_space(12.0);
+        hairline_divider(ui);
+        ui.add_space(12.0);
+
+        // 2. Context-aware Widget Settings
+        ui.label(
+            egui::RichText::new(i18n::t(lang, "editor.widget_options"))
+                .size(12.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(8.0);
+
+        let mut cfg_changed = false;
+        let mut cfg_immediate = false;
+
+        match inst_copy.kind {
+            WidgetKind::Clock => {
+                let mut show_sec = inst_copy.show_seconds;
+                if setting_toggle_row(
+                    ui,
+                    &i18n::t(lang, "editor.show_seconds"),
+                    &i18n::t(lang, "editor.show_seconds_desc"),
+                    &mut show_sec,
+                ) {
+                    if let Some(item) = self
+                        .config
+                        .editor
+                        .active_page_mut()
+                        .widgets_for_mut(ori)
+                        .iter_mut()
+                        .find(|w| w.id == sel_id)
+                    {
+                        item.show_seconds = show_sec;
+                    }
+                    cfg_changed = true;
+                    cfg_immediate = true;
+                }
+            }
+            WidgetKind::Weather => {
+                ui.label(
+                    egui::RichText::new(i18n::t(lang, "widgets.city_label"))
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                let w = ui.available_width();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.config.weather.city)
+                            .desired_width(w)
+                            .hint_text(i18n::t(lang, "widgets.city_hint")),
+                    )
+                    .changed()
+                {
+                    cfg_changed = true;
+                }
+                if let Some(temp) = weather_state.temperature_c {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {:.1}°C ({})",
+                            weather_state.city,
+                            temp,
+                            weather_state.condition_label(lang)
+                        ))
+                        .size(11.5)
+                        .monospace()
+                        .color(ACCENT),
+                    );
+                } else if let Some(err) = &weather_state.last_error {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t_args(
+                                lang,
+                                "widgets.weather_error",
+                                &[("error", err)],
+                            ))
+                            .size(11.0)
+                            .color(STATUS_AMBER),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            WidgetKind::Sysmon => {
+                let mut show_trace = inst_copy.show_trace;
+                if setting_toggle_row(
+                    ui,
+                    &i18n::t(lang, "editor.show_trace"),
+                    &i18n::t(lang, "editor.show_trace_desc"),
+                    &mut show_trace,
+                ) {
+                    if let Some(item) = self
+                        .config
+                        .editor
+                        .active_page_mut()
+                        .widgets_for_mut(ori)
+                        .iter_mut()
+                        .find(|w| w.id == sel_id)
+                    {
+                        item.show_trace = show_trace;
+                    }
+                    cfg_changed = true;
+                    cfg_immediate = true;
+                }
+            }
+            WidgetKind::Media => {
+                let mut compact = inst_copy.compact;
+                if setting_toggle_row(
+                    ui,
+                    &i18n::t(lang, "editor.compact_media"),
+                    &i18n::t(lang, "editor.compact_media_desc"),
+                    &mut compact,
+                ) {
+                    if let Some(item) = self
+                        .config
+                        .editor
+                        .active_page_mut()
+                        .widgets_for_mut(ori)
+                        .iter_mut()
+                        .find(|w| w.id == sel_id)
+                    {
+                        item.compact = compact;
+                    }
+                    cfg_changed = true;
+                    cfg_immediate = true;
+                }
+            }
+            WidgetKind::Image => {
+                ui.label(
+                    egui::RichText::new(i18n::t(lang, "editor.image_file"))
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(i18n::t(lang, "display.choose_file"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Images / GIF", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+                            .pick_file()
+                        {
+                            if let Some(item) = self
+                                .config
+                                .editor
+                                .active_page_mut()
+                                .widgets_for_mut(ori)
+                                .iter_mut()
+                                .find(|w| w.id == sel_id)
+                            {
+                                item.image_path = Some(path);
+                            }
+                            cfg_changed = true;
+                            cfg_immediate = true;
+                        }
+                    }
+                    if inst_copy.image_path.is_some()
+                        && ui
+                            .button(i18n::t(lang, "display.remove"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        if let Some(item) = self
+                            .config
+                            .editor
+                            .active_page_mut()
+                            .widgets_for_mut(ori)
+                            .iter_mut()
+                            .find(|w| w.id == sel_id)
+                        {
+                            item.image_path = None;
+                        }
+                        cfg_changed = true;
+                        cfg_immediate = true;
+                    }
+                });
+                if let Some(p) = &inst_copy.image_path {
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.display().to_string());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(fname)
+                                .size(11.0)
+                                .monospace()
+                                .color(ACCENT),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "editor.image_none"))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(i18n::t(lang, "editor.image_fit"))
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                let mut fit = inst_copy.image_fit;
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_value(&mut fit, ImageFit::Cover, i18n::t(lang, "editor.fit_cover"))
+                        .changed()
+                        || ui
+                            .selectable_value(
+                                &mut fit,
+                                ImageFit::Contain,
+                                i18n::t(lang, "editor.fit_contain"),
+                            )
+                            .changed()
+                    {
+                        if let Some(item) = self
+                            .config
+                            .editor
+                            .active_page_mut()
+                            .widgets_for_mut(ori)
+                            .iter_mut()
+                            .find(|w| w.id == sel_id)
+                        {
+                            item.image_fit = fit;
+                        }
+                        cfg_changed = true;
+                        cfg_immediate = true;
+                    }
+                });
+            }
+            WidgetKind::BambuLab => {
+                if setting_toggle_row(
+                    ui,
+                    &i18n::t(lang, "editor.enable_plugin"),
+                    &i18n::t(lang, "editor.enable_plugin_desc"),
+                    &mut self.config.bambulab.enabled,
+                ) {
+                    cfg_changed = true;
+                    cfg_immediate = true;
+                }
+                if self.config.bambulab.enabled {
+                    ui.add_space(6.0);
+                    let w = ui.available_width();
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "settings.bambu_name"))
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    cfg_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.bambulab.printer_name)
+                                .desired_width(w),
+                        )
+                        .changed();
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "settings.bambu_ip"))
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    cfg_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.bambulab.ip)
+                                .desired_width(w)
+                                .hint_text(i18n::t(lang, "settings.bambu_ip_hint")),
+                        )
+                        .changed();
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "settings.bambu_serial"))
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    cfg_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.bambulab.serial)
+                                .desired_width(w),
+                        )
+                        .changed();
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "settings.bambu_access_code"))
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    cfg_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.bambulab.access_code)
+                                .password(true)
+                                .desired_width(w),
+                        )
+                        .changed();
+
+                    ui.add_space(4.0);
+                    let st_lbl = bambu_state.status_label(lang);
+                    let col = if bambu_state.connected {
+                        ACCENT
+                    } else {
+                        STATUS_AMBER
+                    };
+                    status_badge(ui, col, &format!("{st_lbl}  {}%", bambu_state.mc_percent));
+                }
+            }
+            WidgetKind::Wow => {
+                if setting_toggle_row(
+                    ui,
+                    &i18n::t(lang, "editor.enable_plugin"),
+                    &i18n::t(lang, "editor.enable_plugin_desc"),
+                    &mut self.config.wow.enabled,
+                ) {
+                    cfg_changed = true;
+                    cfg_immediate = true;
+                }
+                if self.config.wow.enabled {
+                    ui.add_space(6.0);
+                    if setting_toggle_row(
+                        ui,
+                        &i18n::t(lang, "settings.wow_pixel_title"),
+                        &i18n::t(lang, "settings.wow_pixel_desc"),
+                        &mut self.config.wow.pixel_bridge_enabled,
+                    ) {
+                        cfg_changed = true;
+                        cfg_immediate = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "settings.wow_saved_vars"))
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    let w = ui.available_width();
+                    cfg_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.wow.saved_variables_path)
+                                .desired_width(w),
+                        )
+                        .changed();
+                    if ui.button(i18n::t(lang, "settings.wow_browse")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Lua SavedVariables", &["lua"])
+                            .pick_file()
+                        {
+                            self.config.wow.saved_variables_path = p.display().to_string();
+                            cfg_changed = true;
+                            cfg_immediate = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    status_badge(
+                        ui,
+                        if wow_state.source != crate::plugins::wow::WowDataSource::None {
+                            ACCENT
+                        } else {
+                            STATUS_AMBER
+                        },
+                        &format!(
+                            "{}  {}",
+                            wow_state.source.badge_label(lang),
+                            format_gold(wow_state.money_copper)
+                        ),
+                    );
+                }
+            }
+        }
+
+        if cfg_changed {
+            self.push_config(cfg_immediate);
+        }
+
+        ui.add_space(16.0);
+        hairline_divider(ui);
+        ui.add_space(12.0);
+
+        let remove_btn = egui::Button::new(
+            egui::RichText::new(i18n::t(lang, "editor.remove_widget"))
+                .size(12.5)
+                .color(STATUS_RED),
+        )
+        .fill(egui::Color32::from_rgb(34, 16, 18))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 32, 36)))
+        .min_size(egui::vec2(ui.available_width(), 32.0));
+        if ui
+            .add(remove_btn)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.remove_widget(sel_id);
+        }
+    }
+
+    fn render_display_tab(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        live_page_id: u64,
+    ) {
+        let lang = self.lang();
+        let ori = self.config.device.orientation;
+        let (cols, rows) = editor::grid_dims(ori);
+
         page_header(
             ui,
-            &i18n::t(lang, "display.title"),
-            &i18n::t(lang, "display.subtitle"),
+            &i18n::t(lang, "editor.title"),
+            &i18n::t(lang, "editor.subtitle"),
         );
-        ui.add_space(14.0);
+        ui.add_space(10.0);
 
-        // Machined D69 Hardware Preview Bezel (single clean surface, no nested card)
+        // Pages Strip: Prebuilt pages + Custom pages + "+ New Page"
+        let page_summaries: Vec<(u64, String, bool, bool)> = self
+            .config
+            .editor
+            .pages
+            .iter()
+            .filter(|p| p.is_available(&self.config))
+            .map(|p| (p.id, p.display_name(lang), p.builtin.is_some(), p.in_carousel))
+            .collect();
+
+        let mut page_switched = false;
+        ui.horizontal_wrapped(|ui| {
+            for (pid, pname, is_prebuilt, _) in &page_summaries {
+                let selected = self.config.editor.active_page_id == *pid;
+                let tag = if *is_prebuilt {
+                    pname.clone()
+                } else {
+                    format!("◆ {pname}")
+                };
+                let btn = egui::Button::new(
+                    egui::RichText::new(tag)
+                        .size(12.5)
+                        .color(if selected { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                )
+                .fill(if selected { ACCENT_TINT } else { BG_SURFACE })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if selected { ACCENT } else { BORDER_HAIRLINE },
+                ))
+                .rounding(egui::Rounding::same(3.0));
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && !selected
+                {
+                    self.config.editor.active_page_id = *pid;
+                    self.selected_widget_id = None;
+                    self.undo_stack.clear();
+                    page_switched = true;
+                }
+            }
+
+            let new_btn = egui::Button::new(
+                egui::RichText::new(i18n::t(lang, "pages.new_page"))
+                    .size(12.0)
+                    .color(ACCENT),
+            )
+            .fill(BG_CHROME)
+            .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+            .rounding(egui::Rounding::same(3.0));
+            if ui
+                .add(new_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.create_custom_page();
+            }
+        });
+        if page_switched {
+            self.push_config(true);
+        }
+
+        ui.add_space(8.0);
+
+        let active_is_prebuilt = self.config.editor.active_page().builtin.is_some();
+        let active_id = self.config.editor.active_page_id;
+        let live_page_name = self
+            .config
+            .editor
+            .page_by_id(live_page_id)
+            .unwrap_or_else(|| self.config.editor.active_page())
+            .display_name(lang);
+
+        // Interactive Live Preview Hardware Bezel Editor
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(7, 8, 10))
             .inner_margin(egui::Margin::same(14.0))
@@ -500,31 +1530,65 @@ impl MiraApp {
             .stroke(egui::Stroke::new(1.0_f32, BORDER_ACTIVE))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let (led, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
                     ui.painter().rect_filled(led, 0.0, ACCENT);
-                    let view_up = live_view.label(lang).to_uppercase();
+                    let page_up = live_page_name.to_uppercase();
                     ui.label(
                         egui::RichText::new(i18n::t_args(
                             lang,
                             "display.live_badge",
-                            &[("view", &view_up)],
+                            &[("view", &page_up)],
                         ))
                         .size(11.5)
                         .monospace()
                         .color(ACCENT),
                     );
-                    let (cw, ch) = self.config.device.orientation.canvas_size();
+                    let kind_badge = if active_is_prebuilt {
+                        i18n::t(lang, "pages.prebuilt_badge")
+                    } else {
+                        i18n::t(lang, "pages.custom_badge")
+                    };
+                    let (cw, ch) = ori.canvas_size();
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{cw}×{ch}  {} FPS",
-                            self.config.device.fps
-                        ))
-                        .size(11.5)
-                        .monospace()
-                        .color(TEXT_MUTED),
+                        egui::RichText::new(format!("{kind_badge}  {cw}×{ch}  {cols}×{rows}"))
+                            .size(11.0)
+                            .monospace()
+                            .color(TEXT_MUTED),
                     );
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !active_is_prebuilt {
+                            let del_btn = egui::Button::new(
+                                egui::RichText::new(i18n::t(lang, "pages.delete_page"))
+                                    .size(11.5)
+                                    .color(STATUS_RED),
+                            )
+                            .fill(egui::Color32::from_rgb(34, 16, 18))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 32, 36)));
+                            if ui
+                                .add(del_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.delete_custom_page(active_id);
+                            }
+                        } else if ui
+                            .button(i18n::t(lang, "pages.reset_page"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.reset_active_page();
+                        }
+
+                        if !self.undo_stack.is_empty()
+                            && ui
+                                .button(i18n::t(lang, "editor.undo"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            self.undo_layout();
+                        }
                         if self.config.dashboard.carousel_enabled
                             && ui.button(i18n::t(lang, "display.next_dashboard")).clicked()
                         {
@@ -532,25 +1596,74 @@ impl MiraApp {
                         }
                     });
                 });
+
+                // Inline page rename bar for Custom pages
+                if !active_is_prebuilt {
+                    ui.add_space(6.0);
+                    let mut name_changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "pages.name_label"))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        let page = self.config.editor.active_page_mut();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut page.name)
+                                    .desired_width(220.0),
+                            )
+                            .changed()
+                        {
+                            name_changed = true;
+                        }
+                    });
+                    if name_changed {
+                        self.push_config(false);
+                    }
+                }
+
+                if let Some((notice, _)) = &self.editor_notice {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(notice).size(11.5).color(STATUS_AMBER));
+                }
+
                 ui.add_space(10.0);
 
                 if let Some(tex) = &self.preview_tex {
                     let avail_w = ui.available_width().min(860.0);
                     let tex_size = tex.size_vec2();
                     let aspect = (tex_size.y / tex_size.x.max(1.0)).max(0.2);
-                    let (draw_w, draw_h) =
-                        if self.config.device.orientation == Orientation::Portrait {
-                            let h = 340.0_f32;
-                            ((h / aspect).min(avail_w), h)
-                        } else {
-                            (avail_w, avail_w * aspect)
-                        };
-                    let img_resp = ui.image((tex.id(), egui::vec2(draw_w, draw_h)));
-                    ui.painter().rect_stroke(
-                        img_resp.rect,
+                    let (draw_w, draw_h) = if ori == Orientation::Portrait {
+                        let h = 420.0_f32;
+                        ((h / aspect).min(avail_w), h)
+                    } else {
+                        (avail_w, avail_w * aspect)
+                    };
+
+                    let (preview_rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(draw_w, draw_h),
+                        egui::Sense::click_and_drag(),
+                    );
+                    self.last_preview_rect = Some(preview_rect);
+
+                    let painter = ui.painter();
+                    painter.image(
+                        tex.id(),
+                        preview_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                    painter.rect_stroke(
+                        preview_rect,
                         0.0,
                         egui::Stroke::new(1.0_f32, BORDER_HAIRLINE),
                     );
+
+                    // Every page (Prebuilt & Custom) is directly editable in the Live Preview!
+                    if !self.config.dashboard.carousel_enabled || live_page_id == self.config.editor.active_page_id {
+                        self.interact_with_grid(ctx, painter, preview_rect, resp.hovered());
+                    }
                 } else {
                     ui.label(
                         egui::RichText::new(i18n::t(lang, "display.initializing"))
@@ -565,53 +1678,10 @@ impl MiraApp {
         let mut changed = false;
         let mut immediate = false;
 
-        ui.columns(2, |cols| {
-            surface_panel(&mut cols[0], |ui| {
+        ui.columns(2, |cols_ui| {
+            surface_panel(&mut cols_ui[0], |ui| {
                 panel_heading(ui, &i18n::t(lang, "display.carousel_card"));
                 ui.add_space(8.0);
-
-                ui.label(
-                    egui::RichText::new(i18n::t(lang, "display.active_view"))
-                        .size(12.0)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for view in DashboardView::ALL {
-                        if !view.is_available(&self.config) {
-                            continue;
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut self.config.dashboard.active_view,
-                                view,
-                                view.label(lang),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                            immediate = true;
-                        }
-                    }
-                });
-
-                if !self.config.bambulab.enabled || !self.config.wow.enabled {
-                    ui.add_space(4.0);
-                    if ui
-                        .link(
-                            egui::RichText::new(i18n::t(lang, "display.enable_plugins_link"))
-                                .size(11.5)
-                                .color(ACCENT),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = NavTab::Settings;
-                    }
-                }
-
-                ui.add_space(10.0);
-                hairline_divider(ui);
-                ui.add_space(10.0);
 
                 if setting_toggle_row(
                     ui,
@@ -637,35 +1707,48 @@ impl MiraApp {
                     {
                         changed = true;
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new(i18n::t(lang, "display.carousel_views"))
+                        egui::RichText::new(i18n::t(lang, "pages.in_carousel"))
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                     );
+                    ui.add_space(4.0);
+                    let available_flags: Vec<bool> = self
+                        .config
+                        .editor
+                        .pages
+                        .iter()
+                        .map(|p| p.is_available(&self.config))
+                        .collect();
+                    let active_count = self
+                        .config
+                        .editor
+                        .pages
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, p)| available_flags[*i] && p.in_carousel)
+                        .count();
                     ui.horizontal_wrapped(|ui| {
-                        for view in DashboardView::ALL {
-                            if !view.is_available(&self.config) {
+                        for (idx, page) in self.config.editor.pages.iter_mut().enumerate() {
+                            if !available_flags[idx] {
                                 continue;
                             }
-                            let mut included = self.config.dashboard.carousel_views.contains(&view);
-                            if ui.checkbox(&mut included, view.label(lang)).changed() {
-                                if included {
-                                    if !self.config.dashboard.carousel_views.contains(&view) {
-                                        self.config.dashboard.carousel_views.push(view);
-                                    }
-                                } else if self.config.dashboard.carousel_views.len() > 1 {
-                                    self.config.dashboard.carousel_views.retain(|v| *v != view);
+                            let label = page.display_name(lang);
+                            let mut inc = page.in_carousel;
+                            if ui.checkbox(&mut inc, label).changed() {
+                                if inc || active_count > 1 {
+                                    page.in_carousel = inc;
+                                    changed = true;
+                                    immediate = true;
                                 }
-                                changed = true;
-                                immediate = true;
                             }
                         }
                     });
                 }
             });
 
-            surface_panel(&mut cols[1], |ui| {
+            surface_panel(&mut cols_ui[1], |ui| {
                 panel_heading(ui, &i18n::t(lang, "display.panel_card"));
                 ui.add_space(8.0);
 
@@ -695,6 +1778,8 @@ impl MiraApp {
                             )
                             .changed()
                         {
+                            self.selected_widget_id = None;
+                            self.undo_stack.clear();
                             changed = true;
                             immediate = true;
                         }
@@ -706,6 +1791,8 @@ impl MiraApp {
                             )
                             .changed()
                         {
+                            self.selected_widget_id = None;
+                            self.undo_stack.clear();
                             changed = true;
                             immediate = true;
                         }
@@ -781,6 +1868,282 @@ impl MiraApp {
 
         if changed {
             self.push_config(immediate);
+        }
+    }
+
+    fn interact_with_grid(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        preview_rect: egui::Rect,
+        hovered_preview: bool,
+    ) {
+        let ori = self.config.device.orientation;
+        let (cols, rows) = editor::grid_dims(ori);
+        let grid_rect = inner_grid_rect(preview_rect, ori);
+        let cell_w = grid_rect.width() / cols as f32;
+        let cell_h = grid_rect.height() / rows as f32;
+
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let down = ctx.input(|i| i.pointer.primary_down());
+        let released = ctx.input(|i| i.pointer.primary_released());
+
+        // Subtle grid intersection marks when hovering, dragging, or a widget is selected
+        let show_grid =
+            hovered_preview || self.drag_state.is_some() || self.selected_widget_id.is_some();
+        if show_grid {
+            let tick_col = egui::Color32::from_rgba_unmultiplied(102, 112, 126, 90);
+            for gy in 0..=rows {
+                for gx in 0..=cols {
+                    let cx = grid_rect.left() + gx as f32 * cell_w;
+                    let cy = grid_rect.top() + gy as f32 * cell_h;
+                    painter.line_segment(
+                        [egui::pos2(cx - 2.5, cy), egui::pos2(cx + 2.5, cy)],
+                        egui::Stroke::new(1.0_f32, tick_col),
+                    );
+                    painter.line_segment(
+                        [egui::pos2(cx, cy - 2.5), egui::pos2(cx, cy + 2.5)],
+                        egui::Stroke::new(1.0_f32, tick_col),
+                    );
+                }
+            }
+        }
+
+        let widgets_snapshot = self
+            .config
+            .editor
+            .active_page()
+            .widgets_for(ori)
+            .to_vec();
+
+        // Hit-test resize handles on currently selected widget first
+        let mut hovered_handle: Option<(u64, ResizeEdge)> = None;
+        if self.drag_state.is_none() {
+            if let (Some(sel_id), Some(pos)) = (self.selected_widget_id, pointer_pos) {
+                if let Some(inst) = widgets_snapshot.iter().find(|w| w.id == sel_id) {
+                    let wr = cell_to_screen(grid_rect, ori, (inst.x, inst.y, inst.w, inst.h));
+                    if let Some(edge) = hit_test_resize_handle(wr, pos) {
+                        hovered_handle = Some((sel_id, edge));
+                    }
+                }
+            }
+        }
+
+        // Hit-test widget body
+        let hovered_widget = if self.drag_state.is_none() && hovered_handle.is_none() {
+            pointer_pos.and_then(|pos| {
+                if !grid_rect.contains(pos) {
+                    return None;
+                }
+                widgets_snapshot.iter().rev().find_map(|inst| {
+                    let wr = cell_to_screen(grid_rect, ori, (inst.x, inst.y, inst.w, inst.h));
+                    wr.contains(pos).then_some(inst.id)
+                })
+            })
+        } else {
+            None
+        };
+
+        // Cursor feedback
+        if let Some((_, edge)) = hovered_handle {
+            ctx.set_cursor_icon(resize_cursor(edge));
+        } else if matches!(self.drag_state, Some(EditorDrag::Resize { .. })) {
+            if let Some(EditorDrag::Resize { edge, .. }) = self.drag_state {
+                ctx.set_cursor_icon(resize_cursor(edge));
+            }
+        } else if matches!(self.drag_state, Some(EditorDrag::Move { .. })) {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if hovered_widget.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        // Start Move or Resize on press inside preview
+        if pressed && self.drag_state.is_none() {
+            if let Some(pos) = pointer_pos {
+                if let Some((sel_id, edge)) = hovered_handle {
+                    if let Some(inst) = widgets_snapshot.iter().find(|w| w.id == sel_id) {
+                        self.drag_state = Some(EditorDrag::Resize {
+                            id: sel_id,
+                            edge,
+                            orig_rect: (inst.x, inst.y, inst.w, inst.h),
+                            snapshot_before: widgets_snapshot.clone(),
+                            resized: false,
+                        });
+                    }
+                } else if let Some(hit_id) = hovered_widget {
+                    self.selected_widget_id = Some(hit_id);
+                    if let Some(inst) = widgets_snapshot.iter().find(|w| w.id == hit_id) {
+                        let col = ((pos.x - grid_rect.left()) / cell_w).floor() as i32;
+                        let row = ((pos.y - grid_rect.top()) / cell_h).floor() as i32;
+                        self.drag_state = Some(EditorDrag::Move {
+                            id: hit_id,
+                            orig_rect: (inst.x, inst.y, inst.w, inst.h),
+                            grab_col_off: col - inst.x as i32,
+                            grab_row_off: row - inst.y as i32,
+                            snapshot_before: widgets_snapshot.clone(),
+                            moved: false,
+                        });
+                    }
+                } else if preview_rect.contains(pos) {
+                    self.selected_widget_id = None;
+                }
+            }
+        }
+
+        // Active Move / Resize live update
+        let mut live_config_changed = false;
+        let mut commit_undo: Option<Vec<WidgetInstance>> = None;
+        let mut finish_drag = false;
+
+        if let Some(pos) = pointer_pos {
+            let cur_col = ((pos.x - grid_rect.left()) / cell_w).floor() as i32;
+            let cur_row = ((pos.y - grid_rect.top()) / cell_h).floor() as i32;
+
+            match &mut self.drag_state {
+                Some(EditorDrag::Move {
+                    id,
+                    orig_rect,
+                    grab_col_off,
+                    grab_row_off,
+                    snapshot_before,
+                    moved,
+                }) => {
+                    let target_id = *id;
+                    let (_, _, w, h) = *orig_rect;
+                    let (nx, ny) = editor::clamp_pos(
+                        ori,
+                        cur_col - *grab_col_off,
+                        cur_row - *grab_row_off,
+                        w,
+                        h,
+                    );
+                    let proposed = (nx, ny, w, h);
+                    let widgets = self.config.editor.active_page_mut().widgets_for_mut(ori);
+                    if editor::can_place(widgets, ori, Some(target_id), proposed) {
+                        if let Some(inst) = widgets.iter_mut().find(|i| i.id == target_id) {
+                            if (inst.x, inst.y) != (nx, ny) {
+                                inst.x = nx;
+                                inst.y = ny;
+                                *moved = true;
+                                live_config_changed = true;
+                            }
+                        }
+                    } else {
+                        let bad_r = cell_to_screen(grid_rect, ori, proposed);
+                        painter.rect(
+                            bad_r,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(240, 72, 72, 28),
+                            egui::Stroke::new(1.5_f32, STATUS_RED),
+                        );
+                    }
+                    if released || !down {
+                        if *moved {
+                            commit_undo = Some(std::mem::take(snapshot_before));
+                        }
+                        finish_drag = true;
+                    }
+                }
+                Some(EditorDrag::Resize {
+                    id,
+                    edge,
+                    orig_rect,
+                    snapshot_before,
+                    resized,
+                }) => {
+                    let target_id = *id;
+                    let kind = self
+                        .config
+                        .editor
+                        .active_page()
+                        .widgets_for(ori)
+                        .iter()
+                        .find(|i| i.id == target_id)
+                        .map(|i| i.kind);
+                    if let Some(kind) = kind {
+                        let proposed = editor::compute_resize_rect(
+                            *orig_rect, *edge, cur_col, cur_row, kind, ori,
+                        );
+                        let widgets = self.config.editor.active_page_mut().widgets_for_mut(ori);
+                        if editor::can_place(widgets, ori, Some(target_id), proposed) {
+                            if let Some(inst) = widgets.iter_mut().find(|i| i.id == target_id) {
+                                if (inst.x, inst.y, inst.w, inst.h) != proposed {
+                                    inst.x = proposed.0;
+                                    inst.y = proposed.1;
+                                    inst.w = proposed.2;
+                                    inst.h = proposed.3;
+                                    *resized = true;
+                                    live_config_changed = true;
+                                }
+                            }
+                        } else {
+                            let bad_r = cell_to_screen(grid_rect, ori, proposed);
+                            painter.rect(
+                                bad_r,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(240, 72, 72, 24),
+                                egui::Stroke::new(1.5_f32, STATUS_RED),
+                            );
+                        }
+                    }
+                    if released || !down {
+                        if *resized {
+                            commit_undo = Some(std::mem::take(snapshot_before));
+                        }
+                        finish_drag = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(prev) = commit_undo {
+            self.push_undo_snapshot(prev);
+        }
+        if finish_drag {
+            self.drag_state = None;
+            self.push_config(true);
+        } else if live_config_changed {
+            self.push_config(false);
+        }
+
+        // Paint hover / selection borders & machined resize handles
+        for inst in self.config.editor.active_page().widgets_for(ori) {
+            let wr = cell_to_screen(grid_rect, ori, (inst.x, inst.y, inst.w, inst.h));
+            let is_selected = self.selected_widget_id == Some(inst.id);
+            let is_hovered = hovered_widget == Some(inst.id);
+
+            if is_selected {
+                painter.rect(
+                    wr,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(46, 230, 166, 14),
+                    egui::Stroke::new(1.75_f32, ACCENT),
+                );
+                // Size badge top-right inside selected widget
+                let tag = format!("{}×{}", inst.w, inst.h);
+                let tag_rect = egui::Rect::from_min_size(
+                    egui::pos2(wr.right() - 34.0, wr.top() + 3.0),
+                    egui::vec2(30.0, 16.0),
+                );
+                painter.rect_filled(tag_rect, 2.0, ACCENT_TINT);
+                painter.text(
+                    tag_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    tag,
+                    egui::FontId::monospace(10.0),
+                    ACCENT,
+                );
+                draw_resize_handles(painter, wr);
+            } else if is_hovered {
+                painter.rect(
+                    wr,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+                    egui::Stroke::new(1.0_f32, BORDER_ACTIVE),
+                );
+            }
         }
     }
 
@@ -1068,17 +2431,6 @@ impl MiraApp {
                 hairline_divider(ui);
                 ui.add_space(10.0);
 
-                if setting_toggle_row(
-                    ui,
-                    &i18n::t(lang, "settings.bambu_overview_title"),
-                    &i18n::t(lang, "settings.bambu_overview_desc"),
-                    &mut self.config.widgets.bambulab,
-                ) {
-                    changed = true;
-                    immediate = true;
-                }
-                ui.add_space(8.0);
-
                 egui::Grid::new("bambu_settings_grid")
                     .num_columns(2)
                     .spacing([16.0, 8.0])
@@ -1355,6 +2707,319 @@ impl MiraApp {
     }
 }
 
+fn inner_grid_rect(preview_rect: egui::Rect, ori: Orientation) -> egui::Rect {
+    let (cw, ch) = ori.canvas_size();
+    let mx = preview_rect.width() * (10.0 / cw as f32);
+    let my = preview_rect.height() * (10.0 / ch as f32);
+    egui::Rect::from_min_max(
+        preview_rect.min + egui::vec2(mx, my),
+        preview_rect.max - egui::vec2(mx, my),
+    )
+}
+
+fn cell_to_screen(grid_rect: egui::Rect, ori: Orientation, cell: (u8, u8, u8, u8)) -> egui::Rect {
+    let (cols, rows) = editor::grid_dims(ori);
+    let cw = grid_rect.width() / cols as f32;
+    let ch = grid_rect.height() / rows as f32;
+    let (x, y, w, h) = cell;
+    egui::Rect::from_min_size(
+        egui::pos2(
+            grid_rect.left() + x as f32 * cw,
+            grid_rect.top() + y as f32 * ch,
+        ),
+        egui::vec2(w as f32 * cw, h as f32 * ch),
+    )
+}
+
+fn hit_test_resize_handle(wr: egui::Rect, pos: egui::Pos2) -> Option<ResizeEdge> {
+    let se = egui::Rect::from_center_size(wr.right_bottom(), egui::vec2(18.0, 18.0));
+    if se.contains(pos) {
+        return Some(ResizeEdge::SouthEast);
+    }
+    let e = egui::Rect::from_center_size(egui::pos2(wr.right(), wr.center().y), egui::vec2(14.0, 26.0));
+    if e.contains(pos) {
+        return Some(ResizeEdge::East);
+    }
+    let s = egui::Rect::from_center_size(egui::pos2(wr.center().x, wr.bottom()), egui::vec2(26.0, 14.0));
+    if s.contains(pos) {
+        return Some(ResizeEdge::South);
+    }
+    let w = egui::Rect::from_center_size(egui::pos2(wr.left(), wr.center().y), egui::vec2(14.0, 26.0));
+    if w.contains(pos) {
+        return Some(ResizeEdge::West);
+    }
+    let n = egui::Rect::from_center_size(egui::pos2(wr.center().x, wr.top()), egui::vec2(26.0, 14.0));
+    if n.contains(pos) {
+        return Some(ResizeEdge::North);
+    }
+    None
+}
+
+fn resize_cursor(edge: ResizeEdge) -> egui::CursorIcon {
+    match edge {
+        ResizeEdge::East | ResizeEdge::West => egui::CursorIcon::ResizeHorizontal,
+        ResizeEdge::North | ResizeEdge::South => egui::CursorIcon::ResizeVertical,
+        ResizeEdge::SouthEast => egui::CursorIcon::ResizeNwSe,
+    }
+}
+
+fn draw_resize_handles(painter: &egui::Painter, wr: egui::Rect) {
+    // Corner SE handle (primary scale grip)
+    painter.rect_filled(
+        egui::Rect::from_center_size(wr.right_bottom(), egui::vec2(9.0, 9.0)),
+        1.0,
+        ACCENT,
+    );
+    // Edge grips (E, S, W, N)
+    painter.rect_filled(
+        egui::Rect::from_center_size(egui::pos2(wr.right(), wr.center().y), egui::vec2(5.0, 18.0)),
+        1.0,
+        ACCENT,
+    );
+    painter.rect_filled(
+        egui::Rect::from_center_size(egui::pos2(wr.center().x, wr.bottom()), egui::vec2(18.0, 5.0)),
+        1.0,
+        ACCENT,
+    );
+    painter.rect_filled(
+        egui::Rect::from_center_size(egui::pos2(wr.left(), wr.center().y), egui::vec2(5.0, 18.0)),
+        1.0,
+        ACCENT_EDGE,
+    );
+    painter.rect_filled(
+        egui::Rect::from_center_size(egui::pos2(wr.center().x, wr.top()), egui::vec2(18.0, 5.0)),
+        1.0,
+        ACCENT_EDGE,
+    );
+}
+
+/// Authored Tech Noir miniature preview for each widget inside the right Widget Library.
+fn draw_widget_mini_preview(p: &egui::Painter, r: egui::Rect, kind: WidgetKind) {
+    p.rect(
+        r,
+        egui::Rounding::same(2.0),
+        egui::Color32::from_rgb(7, 8, 10),
+        egui::Stroke::new(1.0_f32, BORDER_HAIRLINE),
+    );
+    match kind {
+        WidgetKind::Clock => {
+            p.text(
+                egui::pos2(r.left() + 10.0, r.center().y - 3.0),
+                egui::Align2::LEFT_CENTER,
+                "22:45",
+                egui::FontId::monospace(20.0),
+                TEXT_PRIMARY,
+            );
+            p.text(
+                egui::pos2(r.left() + 78.0, r.center().y - 1.0),
+                egui::Align2::LEFT_CENTER,
+                ":08",
+                egui::FontId::monospace(11.0),
+                ACCENT,
+            );
+            p.text(
+                egui::pos2(r.left() + 10.0, r.bottom() - 9.0),
+                egui::Align2::LEFT_CENTER,
+                "2026-12-26",
+                egui::FontId::proportional(9.5),
+                TEXT_MUTED,
+            );
+        }
+        WidgetKind::Weather => {
+            p.text(
+                egui::pos2(r.left() + 10.0, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "14.5°",
+                egui::FontId::monospace(20.0),
+                TEXT_PRIMARY,
+            );
+            p.text(
+                egui::pos2(r.right() - 10.0, r.top() + 15.0),
+                egui::Align2::RIGHT_CENTER,
+                "CLEAR",
+                egui::FontId::proportional(10.5),
+                ACCENT,
+            );
+            p.text(
+                egui::pos2(r.right() - 10.0, r.bottom() - 11.0),
+                egui::Align2::RIGHT_CENTER,
+                "RH 62% • 11 km/h",
+                egui::FontId::monospace(9.0),
+                TEXT_MUTED,
+            );
+        }
+        WidgetKind::Sysmon => {
+            for (row, (lbl, lit)) in [("CPU", 9), ("GPU", 5), ("RAM", 10)].into_iter().enumerate() {
+                let y = r.top() + 12.0 + row as f32 * 13.0;
+                p.text(
+                    egui::pos2(r.left() + 10.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    lbl,
+                    egui::FontId::monospace(9.0),
+                    TEXT_MUTED,
+                );
+                for s in 0..14 {
+                    let sx = r.left() + 42.0 + s as f32 * 9.5;
+                    let col = if s < lit {
+                        ACCENT
+                    } else {
+                        egui::Color32::from_rgb(24, 28, 35)
+                    };
+                    p.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(sx, y - 3.0), egui::vec2(7.0, 6.0)),
+                        0.0,
+                        col,
+                    );
+                }
+            }
+        }
+        WidgetKind::Media => {
+            let cy = r.center().y;
+            let tri = vec![
+                egui::pos2(r.left() + 12.0, cy - 6.0),
+                egui::pos2(r.left() + 22.0, cy),
+                egui::pos2(r.left() + 12.0, cy + 6.0),
+            ];
+            p.add(egui::Shape::convex_polygon(tri, ACCENT, egui::Stroke::NONE));
+            p.text(
+                egui::pos2(r.left() + 32.0, cy - 5.0),
+                egui::Align2::LEFT_CENTER,
+                "Midnight City",
+                egui::FontId::proportional(11.5),
+                TEXT_PRIMARY,
+            );
+            p.text(
+                egui::pos2(r.left() + 32.0, cy + 8.0),
+                egui::Align2::LEFT_CENTER,
+                "M83",
+                egui::FontId::proportional(9.5),
+                TEXT_MUTED,
+            );
+        }
+        WidgetKind::Image => {
+            let fr = egui::Rect::from_min_max(
+                r.min + egui::vec2(10.0, 9.0),
+                egui::pos2(r.left() + 58.0, r.bottom() - 9.0),
+            );
+            p.rect_stroke(fr, 1.0, egui::Stroke::new(1.0_f32, BORDER_ACTIVE));
+            let s = egui::Stroke::new(1.3_f32, ACCENT);
+            p.line_segment([egui::pos2(fr.left() + 4.0, fr.bottom() - 4.0), egui::pos2(fr.left() + 17.0, fr.top() + 11.0)], s);
+            p.line_segment([egui::pos2(fr.left() + 17.0, fr.top() + 11.0), egui::pos2(fr.left() + 28.0, fr.bottom() - 10.0)], s);
+            p.line_segment([egui::pos2(fr.left() + 28.0, fr.bottom() - 10.0), egui::pos2(fr.left() + 37.0, fr.top() + 15.0)], s);
+            p.line_segment([egui::pos2(fr.left() + 37.0, fr.top() + 15.0), egui::pos2(fr.right() - 4.0, fr.bottom() - 4.0)], s);
+            p.text(
+                egui::pos2(fr.right() + 12.0, r.center().y - 5.0),
+                egui::Align2::LEFT_CENTER,
+                "PNG / JPG / GIF",
+                egui::FontId::monospace(10.5),
+                TEXT_PRIMARY,
+            );
+            p.text(
+                egui::pos2(fr.right() + 12.0, r.center().y + 9.0),
+                egui::Align2::LEFT_CENTER,
+                "Cover • Contain",
+                egui::FontId::proportional(9.5),
+                TEXT_MUTED,
+            );
+        }
+        WidgetKind::BambuLab => {
+            p.text(
+                egui::pos2(r.left() + 10.0, r.top() + 14.0),
+                egui::Align2::LEFT_CENTER,
+                "PRINTING",
+                egui::FontId::proportional(10.5),
+                ACCENT,
+            );
+            p.text(
+                egui::pos2(r.right() - 10.0, r.top() + 14.0),
+                egui::Align2::RIGHT_CENTER,
+                "68%",
+                egui::FontId::monospace(12.5),
+                TEXT_PRIMARY,
+            );
+            for s in 0..18 {
+                let sx = r.left() + 10.0 + s as f32 * 10.5;
+                let col = if s < 12 {
+                    ACCENT
+                } else {
+                    egui::Color32::from_rgb(24, 28, 35)
+                };
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(sx, r.top() + 25.0), egui::vec2(8.0, 7.0)),
+                    0.0,
+                    col,
+                );
+            }
+            p.text(
+                egui::pos2(r.left() + 10.0, r.bottom() - 8.0),
+                egui::Align2::LEFT_CENTER,
+                "220°C / 55°C • AMS #2",
+                egui::FontId::monospace(9.0),
+                TEXT_MUTED,
+            );
+        }
+        WidgetKind::Wow => {
+            p.text(
+                egui::pos2(r.left() + 10.0, r.top() + 18.0),
+                egui::Align2::LEFT_CENTER,
+                "1.482g 54s",
+                egui::FontId::monospace(14.0),
+                STATUS_AMBER,
+            );
+            p.text(
+                egui::pos2(r.right() - 10.0, r.top() + 14.0),
+                egui::Align2::RIGHT_CENTER,
+                "LIVE",
+                egui::FontId::monospace(9.5),
+                ACCENT,
+            );
+            p.text(
+                egui::pos2(r.left() + 10.0, r.bottom() - 10.0),
+                egui::Align2::LEFT_CENTER,
+                "Bags 18/76 • 91%",
+                egui::FontId::monospace(9.5),
+                TEXT_MUTED,
+            );
+        }
+    }
+}
+
+fn grid_stepper_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: u8,
+    min: u8,
+    max: u8,
+) -> Option<u8> {
+    let mut next = None;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(12.0).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_inc = value < max;
+            if ui
+                .add_enabled(can_inc, egui::Button::new("+").min_size(egui::vec2(26.0, 22.0)))
+                .clicked()
+            {
+                next = Some(value + 1);
+            }
+            ui.label(
+                egui::RichText::new(format!("{value:2}"))
+                    .size(12.0)
+                    .monospace()
+                    .color(TEXT_PRIMARY),
+            );
+            let can_dec = value > min;
+            if ui
+                .add_enabled(can_dec, egui::Button::new("−").min_size(egui::vec2(26.0, 22.0)))
+                .clicked()
+            {
+                next = Some(value - 1);
+            }
+        });
+    });
+    next
+}
+
 fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(
         egui::RichText::new(title)
@@ -1493,9 +3158,7 @@ fn nav_item(
     } else {
         egui::Color32::TRANSPARENT
     };
-    let fg = if selected {
-        TEXT_PRIMARY
-    } else if response.hovered() {
+    let fg = if selected || response.hovered() {
         TEXT_PRIMARY
     } else {
         TEXT_SECONDARY
@@ -1625,7 +3288,7 @@ fn sidebar_plugin_row(
 
 fn setting_toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, value: &mut bool) -> bool {
     let mut changed = false;
-    let text_w = (ui.available_width() - 54.0).max(120.0);
+    let text_w = (ui.available_width() - 54.0).max(110.0);
     ui.horizontal(|ui| {
         ui.allocate_ui(egui::vec2(text_w, 0.0), |ui| {
             ui.vertical(|ui| {

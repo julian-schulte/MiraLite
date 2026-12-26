@@ -166,7 +166,9 @@
     "wow_bags_free": "TASCHENPLÄTZE FREI",
     "wow_bags_short": "TASCHEN FREI",
     "wow_durability": "HALTBARKEIT",
-    "wow_ilvl": "Item-Level: {{ilvl}}"
+    "wow_ilvl": "Item-Level: {{ilvl}}",
+    "image_placeholder": "BILD / GIF",
+    "image_missing": "DATEI FEHLT"
   },
   "bambu_status": {
     "running": "DRUCKT",
@@ -209,5 +211,59 @@
     "thunderstorm": "Gewitter",
     "heavy_thunderstorm": "Starkes Gewitter",
     "unknown": "Unbekannt"
+  },
+  "editor": {
+    "title": "Display-Editor",
+    "subtitle": "Widgets von rechts auf die Vorschau ziehen, direkt verschieben oder an Kanten skalieren.",
+    "library_title": "Widgets",
+    "library_subtitle": "Auf die Vorschau ziehen oder mit + platzieren.",
+    "back_to_library": "← Alle Widgets",
+    "empty_canvas": "Widget hierher ziehen, um dein Layout zu bauen",
+    "undo": "Rückgängig",
+    "reset_layout": "Layout zurücksetzen",
+    "add_tooltip": "Zum Layout hinzufügen",
+    "no_space": "Raster voll — erst ein Widget verkleinern oder entfernen.",
+    "switch_to_overview": "Übersichts-Layout bearbeiten",
+    "layout_section": "Position & Größe",
+    "pos_x": "Spalte (X)",
+    "pos_y": "Zeile (Y)",
+    "size_w": "Breite (W)",
+    "size_h": "Höhe (H)",
+    "widget_options": "Widget-Einstellungen",
+    "show_seconds": "Sekunden anzeigen",
+    "show_seconds_desc": "Zeigt :SS direkt neben der Uhrzeit",
+    "show_trace": "CPU-Verlaufskurve",
+    "show_trace_desc": "Live-Verlauf bei ausreichender Höhe einblenden",
+    "compact_media": "Kompakte Leiste",
+    "compact_media_desc": "Immer als einzeilige Leiste darstellen",
+    "enable_plugin": "Plugin aktivieren",
+    "enable_plugin_desc": "Live-Verbindung im Hintergrund einschalten",
+    "remove_widget": "Widget entfernen",
+    "image_file": "Bild- oder GIF-Datei",
+    "image_none": "Keine Datei gewählt",
+    "image_fit": "Skalierung",
+    "fit_cover": "Ausfüllen (Cover)",
+    "fit_contain": "Einpassen (Contain)",
+    "widgets": {
+      "clock": "Uhr & Datum",
+      "weather": "Wetter",
+      "sysmon": "System-Monitor",
+      "media": "Medien",
+      "image": "Bild / GIF",
+      "image_desc": "Zeigt ein Foto oder animiertes GIF in beliebiger Rastergröße",
+      "bambulab": "Bambu Lab",
+      "wow": "WoW Bridge"
+    }
+  },
+  "pages": {
+    "prebuilt_badge": "VORLAGE",
+    "custom_badge": "EIGEN",
+    "new_page": "+ Neue Seite",
+    "default_custom_name": "Seite {{n}}",
+    "untitled": "Unbenannte Seite",
+    "name_label": "Seitenname:",
+    "delete_page": "Seite löschen",
+    "reset_page": "Seite zurücksetzen",
+    "in_carousel": "Seiten im Karussell"
   }
 }

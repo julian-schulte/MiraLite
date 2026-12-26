@@ -166,7 +166,9 @@
     "wow_bags_free": "FREE BAG SLOTS",
     "wow_bags_short": "FREE BAGS",
     "wow_durability": "DURABILITY",
-    "wow_ilvl": "Item Level: {{ilvl}}"
+    "wow_ilvl": "Item Level: {{ilvl}}",
+    "image_placeholder": "IMAGE / GIF",
+    "image_missing": "FILE NOT FOUND"
   },
   "bambu_status": {
     "running": "PRINTING",
@@ -209,5 +211,59 @@
     "thunderstorm": "Thunderstorm",
     "heavy_thunderstorm": "Severe storm",
     "unknown": "Unknown"
+  },
+  "editor": {
+    "title": "Display Editor",
+    "subtitle": "Drag widgets from the right onto the preview, move or resize edges directly.",
+    "library_title": "Widgets",
+    "library_subtitle": "Drag onto the preview or click + to place.",
+    "back_to_library": "← All Widgets",
+    "empty_canvas": "Drag a widget here to build your layout",
+    "undo": "Undo",
+    "reset_layout": "Reset layout",
+    "add_tooltip": "Add to layout",
+    "no_space": "Grid full — resize or remove a widget first.",
+    "switch_to_overview": "Editing Overview layout",
+    "layout_section": "Position & Size",
+    "pos_x": "Column (X)",
+    "pos_y": "Row (Y)",
+    "size_w": "Width (W)",
+    "size_h": "Height (H)",
+    "widget_options": "Widget Settings",
+    "show_seconds": "Show seconds",
+    "show_seconds_desc": "Display :SS next to the clock",
+    "show_trace": "CPU history trace",
+    "show_trace_desc": "Show live load graph when height allows",
+    "compact_media": "Compact bar",
+    "compact_media_desc": "Keep single-line ticker layout",
+    "enable_plugin": "Enable plugin",
+    "enable_plugin_desc": "Activate live background connection",
+    "remove_widget": "Remove widget",
+    "image_file": "Image or GIF file",
+    "image_none": "No file selected",
+    "image_fit": "Scaling",
+    "fit_cover": "Fill (Cover)",
+    "fit_contain": "Fit (Contain)",
+    "widgets": {
+      "clock": "Clock & Date",
+      "weather": "Weather",
+      "sysmon": "System Monitor",
+      "media": "Now Playing",
+      "image": "Image / GIF",
+      "image_desc": "Display a static photo or animated GIF inside any grid slot",
+      "bambulab": "Bambu Lab",
+      "wow": "WoW Bridge"
+    }
+  },
+  "pages": {
+    "prebuilt_badge": "PREBUILT",
+    "custom_badge": "CUSTOM",
+    "new_page": "+ New Page",
+    "default_custom_name": "Custom {{n}}",
+    "untitled": "Untitled Page",
+    "name_label": "Page name:",
+    "delete_page": "Delete page",
+    "reset_page": "Reset page",
+    "in_carousel": "Pages in carousel"
   }
 }

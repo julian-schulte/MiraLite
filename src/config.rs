@@ -251,6 +251,308 @@ impl Default for DashboardConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFit {
+    #[default]
+    Cover,
+    Contain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetKind {
+    Clock,
+    Weather,
+    Sysmon,
+    Media,
+    Image,
+    BambuLab,
+    Wow,
+}
+
+impl WidgetKind {
+    pub const ALL: [WidgetKind; 7] = [
+        WidgetKind::Clock,
+        WidgetKind::Weather,
+        WidgetKind::Sysmon,
+        WidgetKind::Media,
+        WidgetKind::Image,
+        WidgetKind::BambuLab,
+        WidgetKind::Wow,
+    ];
+
+    pub fn label(self, lang: Language) -> String {
+        let key = match self {
+            WidgetKind::Clock => "editor.widgets.clock",
+            WidgetKind::Weather => "editor.widgets.weather",
+            WidgetKind::Sysmon => "editor.widgets.sysmon",
+            WidgetKind::Media => "editor.widgets.media",
+            WidgetKind::Image => "editor.widgets.image",
+            WidgetKind::BambuLab => "editor.widgets.bambulab",
+            WidgetKind::Wow => "editor.widgets.wow",
+        };
+        i18n::t(lang, key)
+    }
+
+    pub fn description(self, lang: Language) -> String {
+        let key = match self {
+            WidgetKind::Clock => "widgets.clock_desc",
+            WidgetKind::Weather => "widgets.weather_desc",
+            WidgetKind::Sysmon => "widgets.sysmon_desc",
+            WidgetKind::Media => "widgets.media_desc",
+            WidgetKind::Image => "editor.widgets.image_desc",
+            WidgetKind::BambuLab => "settings.bambu_desc",
+            WidgetKind::Wow => "settings.wow_desc",
+        };
+        i18n::t(lang, key)
+    }
+
+    pub fn min_size(self, orientation: Orientation) -> (u8, u8) {
+        match orientation {
+            Orientation::Landscape => match self {
+                WidgetKind::Clock => (3, 1),
+                WidgetKind::Weather => (3, 1),
+                WidgetKind::Sysmon => (3, 2),
+                WidgetKind::Media => (3, 1),
+                WidgetKind::Image => (2, 1),
+                WidgetKind::BambuLab => (4, 2),
+                WidgetKind::Wow => (4, 2),
+            },
+            Orientation::Portrait => match self {
+                WidgetKind::Clock => (2, 2),
+                WidgetKind::Weather => (2, 1),
+                WidgetKind::Sysmon => (2, 3),
+                WidgetKind::Media => (2, 1),
+                WidgetKind::Image => (2, 2),
+                WidgetKind::BambuLab => (2, 3),
+                WidgetKind::Wow => (2, 3),
+            },
+        }
+    }
+
+    pub fn default_size(self, orientation: Orientation) -> (u8, u8) {
+        match orientation {
+            Orientation::Landscape => match self {
+                WidgetKind::Clock => (4, 2),
+                WidgetKind::Weather => (4, 1),
+                WidgetKind::Sysmon => (4, 3),
+                WidgetKind::Media => (6, 1),
+                WidgetKind::Image => (4, 2),
+                WidgetKind::BambuLab => (4, 3),
+                WidgetKind::Wow => (4, 3),
+            },
+            Orientation::Portrait => match self {
+                WidgetKind::Clock => (4, 2),
+                WidgetKind::Weather => (4, 1),
+                WidgetKind::Sysmon => (4, 4),
+                WidgetKind::Media => (4, 1),
+                WidgetKind::Image => (4, 3),
+                WidgetKind::BambuLab => (4, 4),
+                WidgetKind::Wow => (4, 4),
+            },
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WidgetInstance {
+    pub id: u64,
+    pub kind: WidgetKind,
+    pub x: u8,
+    pub y: u8,
+    pub w: u8,
+    pub h: u8,
+    #[serde(default = "default_true")]
+    pub show_seconds: bool,
+    #[serde(default = "default_true")]
+    pub show_trace: bool,
+    pub compact: bool,
+    pub image_path: Option<PathBuf>,
+    pub image_fit: ImageFit,
+}
+
+impl Default for WidgetInstance {
+    fn default() -> Self {
+        Self::new(1, WidgetKind::Clock, 0, 0, 4, 2)
+    }
+}
+
+impl WidgetInstance {
+    pub fn new(id: u64, kind: WidgetKind, x: u8, y: u8, w: u8, h: u8) -> Self {
+        Self {
+            id,
+            kind,
+            x,
+            y,
+            w,
+            h,
+            show_seconds: true,
+            show_trace: true,
+            compact: false,
+            image_path: None,
+            image_fit: ImageFit::Cover,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinPage {
+    Overview,
+    ClockWeather,
+    Sysmon,
+    BambuLab,
+    Media,
+    Wow,
+}
+
+impl BuiltinPage {
+    pub fn label(self, lang: Language) -> String {
+        let key = match self {
+            BuiltinPage::Overview => "views.overview",
+            BuiltinPage::ClockWeather => "views.big_clock",
+            BuiltinPage::Sysmon => "views.big_sysmon",
+            BuiltinPage::BambuLab => "views.big_bambu",
+            BuiltinPage::Media => "views.big_media",
+            BuiltinPage::Wow => "views.big_wow",
+        };
+        i18n::t(lang, key)
+    }
+
+    pub fn is_available(self, cfg: &AppConfig) -> bool {
+        match self {
+            BuiltinPage::BambuLab => cfg.bambulab.enabled,
+            BuiltinPage::Wow => cfg.wow.enabled,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DashboardPage {
+    pub id: u64,
+    pub name: String,
+    pub builtin: Option<BuiltinPage>,
+    #[serde(default = "default_true")]
+    pub in_carousel: bool,
+    pub landscape_widgets: Vec<WidgetInstance>,
+    pub portrait_widgets: Vec<WidgetInstance>,
+}
+
+impl Default for DashboardPage {
+    fn default() -> Self {
+        crate::editor::prebuilt_page(1, BuiltinPage::Overview, false)
+    }
+}
+
+impl DashboardPage {
+    pub fn display_name(&self, lang: Language) -> String {
+        if let Some(b) = self.builtin {
+            b.label(lang)
+        } else if self.name.trim().is_empty() {
+            i18n::t(lang, "pages.untitled")
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn is_available(&self, cfg: &AppConfig) -> bool {
+        match self.builtin {
+            Some(b) => b.is_available(cfg),
+            None => true,
+        }
+    }
+
+    pub fn widgets_for(&self, orientation: Orientation) -> &[WidgetInstance] {
+        match orientation {
+            Orientation::Landscape => &self.landscape_widgets,
+            Orientation::Portrait => &self.portrait_widgets,
+        }
+    }
+
+    pub fn widgets_for_mut(&mut self, orientation: Orientation) -> &mut Vec<WidgetInstance> {
+        match orientation {
+            Orientation::Landscape => &mut self.landscape_widgets,
+            Orientation::Portrait => &mut self.portrait_widgets,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorConfig {
+    pub pages: Vec<DashboardPage>,
+    pub active_page_id: u64,
+    // Legacy fields preserved for smooth migration of older config.toml files
+    #[serde(default, skip_serializing)]
+    pub landscape_widgets: Vec<WidgetInstance>,
+    #[serde(default, skip_serializing)]
+    pub portrait_widgets: Vec<WidgetInstance>,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            pages: crate::editor::default_pages(false),
+            active_page_id: 1,
+            landscape_widgets: Vec::new(),
+            portrait_widgets: Vec::new(),
+        }
+    }
+}
+
+impl EditorConfig {
+    pub fn ensure_pages(&mut self, include_bambu: bool) {
+        if self.pages.is_empty() {
+            self.pages = crate::editor::default_pages(include_bambu);
+            if !self.landscape_widgets.is_empty() {
+                if let Some(ov) = self.pages.first_mut() {
+                    ov.landscape_widgets = std::mem::take(&mut self.landscape_widgets);
+                }
+            }
+            if !self.portrait_widgets.is_empty() {
+                if let Some(ov) = self.pages.first_mut() {
+                    ov.portrait_widgets = std::mem::take(&mut self.portrait_widgets);
+                }
+            }
+            self.active_page_id = self.pages[0].id;
+        }
+    }
+
+    pub fn page_by_id(&self, id: u64) -> Option<&DashboardPage> {
+        self.pages.iter().find(|p| p.id == id)
+    }
+
+    pub fn page_by_id_mut(&mut self, id: u64) -> Option<&mut DashboardPage> {
+        self.pages.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn active_page(&self) -> &DashboardPage {
+        self.page_by_id(self.active_page_id)
+            .unwrap_or(&self.pages[0])
+    }
+
+    pub fn active_page_mut(&mut self) -> &mut DashboardPage {
+        let active_id = self.active_page_id;
+        if let Some(idx) = self.pages.iter().position(|p| p.id == active_id) {
+            &mut self.pages[idx]
+        } else {
+            &mut self.pages[0]
+        }
+    }
+
+    pub fn next_page_id(&self) -> u64 {
+        self.pages.iter().map(|p| p.id).max().unwrap_or(0) + 1
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
@@ -264,6 +566,8 @@ pub struct AppConfig {
     pub dashboard: DashboardConfig,
     #[serde(default)]
     pub wow: WowConfig,
+    #[serde(default)]
+    pub editor: EditorConfig,
 }
 
 impl AppConfig {
@@ -315,6 +619,14 @@ impl AppConfig {
         }
         if !self.dashboard.active_view.is_available(self) {
             self.dashboard.active_view = DashboardView::Overview;
+        }
+        self.editor.ensure_pages(self.bambulab.enabled);
+        let active_ok = self
+            .editor
+            .page_by_id(self.editor.active_page_id)
+            .map_or(false, |p| p.is_available(self));
+        if !active_ok {
+            self.editor.active_page_id = self.editor.pages[0].id;
         }
     }
 }

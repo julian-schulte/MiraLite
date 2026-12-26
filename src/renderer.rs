@@ -1,4 +1,5 @@
-use crate::config::{AppConfig, DashboardView, Orientation};
+use crate::config::{AppConfig, DashboardPage, DashboardView, Orientation, WidgetInstance, WidgetKind};
+use crate::editor;
 use crate::i18n;
 use crate::plugins::sysmon::format_rate;
 use crate::plugins::wow::{format_gold, format_gold_delta};
@@ -7,6 +8,7 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::{Context, Result};
 use image::{DynamicImage, RgbaImage};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use std::collections::HashMap;
 use std::fs;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
@@ -58,6 +60,56 @@ impl DashboardRenderer {
             tracing::warn!("No font available; text will be omitted");
         }
         Self { sans, mono }
+    }
+
+    /// Render a dashboard page (prebuilt or custom) using its dynamic widget grid layout.
+    pub fn render_page(
+        &self,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+        bg_frame: Option<&RgbaImage>,
+        page: &DashboardPage,
+        widget_frames: &HashMap<u64, RgbaImage>,
+        carousel_indicator: Option<(usize, usize)>,
+    ) -> RgbaImage {
+        let (w, h) = cfg.device.orientation.canvas_size();
+        let mut pixmap = Pixmap::new(w, h).expect("valid pixmap size");
+
+        if let Some(bg) = bg_frame {
+            if bg.width() == w && bg.height() == h {
+                pixmap.data_mut().copy_from_slice(bg.as_raw());
+            }
+            let alpha = (cfg.background.dim_opacity.clamp(0.0, 0.95) * 255.0) as u8;
+            fill_rect(
+                &mut pixmap,
+                0.0,
+                0.0,
+                w as f32,
+                h as f32,
+                Color::from_rgba8(6, 7, 9, alpha),
+            );
+        } else {
+            fill_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, rgba(VOID_BG));
+            draw_frame_outline(&mut pixmap, 10.0, 10.0, w as f32 - 20.0, h as f32 - 20.0);
+        }
+
+        self.render_widget_list(
+            &mut pixmap,
+            w,
+            h,
+            cfg,
+            snap,
+            page.widgets_for(cfg.device.orientation),
+            widget_frames,
+        );
+
+        if let Some((idx, total)) = carousel_indicator {
+            if total > 1 {
+                draw_carousel_ticks(&mut pixmap, w as f32, h as f32, idx, total);
+            }
+        }
+
+        RgbaImage::from_raw(w, h, pixmap.take()).expect("rgba buffer size matches")
     }
 
     /// Render the selected dashboard view into a canvas RGBA image (`1280x480` or `480x1280`).
@@ -125,136 +177,726 @@ impl DashboardRenderer {
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
     ) {
-        let lang = cfg.general.language;
-        let show_bambu = cfg.bambulab.enabled && cfg.widgets.bambulab;
+        let empty_frames = HashMap::new();
+        let widgets = cfg.editor.active_page().widgets_for(cfg.device.orientation);
+        self.render_widget_list(pixmap, w, h, cfg, snap, widgets, &empty_frames);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_widget_list(
+        &self,
+        pixmap: &mut Pixmap,
+        w: u32,
+        h: u32,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+        widgets: &[WidgetInstance],
+        widget_frames: &HashMap<u64, RgbaImage>,
+    ) {
+        let m = 10.0;
+        let inner_w = w as f32 - m * 2.0;
+        let inner_h = h as f32 - m * 2.0;
         let has_bg = cfg.background.image_path.is_some();
+        let (cols, rows) = editor::grid_dims(cfg.device.orientation);
+        let cell_w = inner_w / cols as f32;
+        let cell_h = inner_h / rows as f32;
 
-        match cfg.device.orientation {
-            Orientation::Landscape => {
-                let m = 10.0;
-                let inner_w = w as f32 - m * 2.0;
-                let bar_h = if cfg.widgets.media { 50.0 } else { 0.0 };
-                let main_h = h as f32 - m * 2.0 - bar_h;
+        if widgets.is_empty() {
+            let lang = cfg.general.language;
+            let hint = i18n::t(lang, "editor.empty_canvas");
+            let tw = self.measure_text(FontKind::Sans, &hint, 22.0);
+            self.draw_text(
+                pixmap,
+                FontKind::Sans,
+                &hint,
+                ((w as f32) - tw) * 0.5,
+                (h as f32) * 0.5,
+                22.0,
+                TXT_MUTED,
+            );
+            return;
+        }
 
-                if has_bg {
-                    fill_rect(pixmap, m, m, inner_w, main_h + bar_h, rgba(PANEL_TINT));
-                    draw_frame_outline(pixmap, m, m, inner_w, main_h + bar_h);
+        for inst in widgets {
+            let wx = m + inst.x as f32 * cell_w;
+            let wy = m + inst.y as f32 * cell_h;
+            let ww = inst.w as f32 * cell_w;
+            let wh = inst.h as f32 * cell_h;
+
+            if has_bg && inst.kind != WidgetKind::Image {
+                fill_rect(pixmap, wx, wy, ww, wh, rgba(PANEL_TINT));
+            }
+
+            match inst.kind {
+                WidgetKind::Clock => self.draw_widget_clock(pixmap, wx, wy, ww, wh, cfg, snap, inst),
+                WidgetKind::Weather => self.draw_widget_weather(pixmap, wx, wy, ww, wh, cfg, snap),
+                WidgetKind::Sysmon => self.draw_widget_sysmon(pixmap, wx, wy, ww, wh, cfg, snap, inst),
+                WidgetKind::Media => self.draw_widget_media(pixmap, wx, wy, ww, wh, cfg, snap, inst),
+                WidgetKind::Image => self.draw_widget_image(
+                    pixmap,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    cfg,
+                    inst,
+                    widget_frames.get(&inst.id),
+                ),
+                WidgetKind::BambuLab => self.draw_widget_bambu(pixmap, wx, wy, ww, wh, cfg, snap),
+                WidgetKind::Wow => self.draw_widget_wow(pixmap, wx, wy, ww, wh, cfg, snap),
+            }
+
+            draw_frame_outline(pixmap, wx, wy, ww, wh);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_widget_image(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cfg: &AppConfig,
+        inst: &WidgetInstance,
+        frame: Option<&RgbaImage>,
+    ) {
+        if let Some(img) = frame {
+            let dst_x = (x.round() as i32) + 1;
+            let dst_y = (y.round() as i32) + 1;
+            let max_w = ((w.round() as i32) - 2).max(0);
+            let max_h = ((h.round() as i32) - 2).max(0);
+            let pw = pixmap.width() as i32;
+            let ph = pixmap.height() as i32;
+            let data = pixmap.data_mut();
+            let src = img.as_raw();
+            let sw = img.width() as i32;
+            let sh = img.height() as i32;
+            let copy_w = sw.min(max_w);
+            let copy_h = sh.min(max_h);
+
+            for row in 0..copy_h {
+                let py = dst_y + row;
+                if py < 0 || py >= ph {
+                    continue;
                 }
-
-                if show_bambu {
-                    // 3-zone architectural hairline split
-                    let c1_w = 426.0;
-                    let c2_w = 414.0;
-                    let c3_w = inner_w - c1_w - c2_w;
-                    let x1 = m;
-                    let x2 = x1 + c1_w;
-                    let x3 = x2 + c2_w;
-
-                    draw_vline(pixmap, x2, m, main_h, rgba(GRID_LINE));
-                    draw_vline(pixmap, x3, m, main_h, rgba(GRID_LINE));
-                    draw_cross_tick(pixmap, x2, m + main_h * 0.5);
-                    draw_cross_tick(pixmap, x3, m + main_h * 0.5);
-
-                    self.draw_clock_weather_zone(pixmap, x1, m, c1_w, main_h, cfg, snap, false);
-                    self.draw_sysmon_zone(pixmap, x2, m, c2_w, main_h, cfg, snap, false);
-                    self.draw_bambu_zone(pixmap, x3, m, c3_w, main_h, cfg, snap);
-                } else {
-                    // Adaptive 2-zone editorial split when Bambu is disabled
-                    let c1_w = 590.0;
-                    let c2_w = inner_w - c1_w;
-                    let x1 = m;
-                    let x2 = x1 + c1_w;
-
-                    draw_vline(pixmap, x2, m, main_h, rgba(GRID_LINE));
-                    draw_cross_tick(pixmap, x2, m + main_h * 0.5);
-
-                    self.draw_clock_weather_zone(pixmap, x1, m, c1_w, main_h, cfg, snap, true);
-                    self.draw_sysmon_zone(pixmap, x2, m, c2_w, main_h, cfg, snap, true);
-                }
-
-                if cfg.widgets.media {
-                    let by = m + main_h;
-                    draw_hline(pixmap, m, by, inner_w, rgba(GRID_LINE));
-                    let play_col = if snap.media.is_playing {
-                        SIGNAL_MINT
-                    } else {
-                        TXT_MUTED
-                    };
-                    draw_media_glyph(pixmap, m + 24.0, by + 17.0, 14.0, snap.media.is_playing, play_col);
-                    self.draw_text(
-                        pixmap,
-                        FontKind::Sans,
-                        &i18n::t(lang, "canvas.media_short"),
-                        m + 52.0,
-                        by + 30.0,
-                        14.0,
-                        TXT_MUTED,
-                    );
-                    self.draw_text(
-                        pixmap,
-                        FontKind::Sans,
-                        &truncate(&snap.media.display_line(lang), 78),
-                        m + 124.0,
-                        by + 31.0,
-                        19.0,
-                        TXT_PRIMARY,
-                    );
+                for col in 0..copy_w {
+                    let px = dst_x + col;
+                    if px < 0 || px >= pw {
+                        continue;
+                    }
+                    let si = ((row * sw + col) * 4) as usize;
+                    let di = ((py * pw + px) * 4) as usize;
+                    let a = src[si + 3] as f32 / 255.0;
+                    if a >= 0.99 {
+                        data[di] = src[si];
+                        data[di + 1] = src[si + 1];
+                        data[di + 2] = src[si + 2];
+                        data[di + 3] = 255;
+                    } else if a > 0.0 {
+                        let inv = 1.0 - a;
+                        data[di] = (src[si] as f32 * a + data[di] as f32 * inv) as u8;
+                        data[di + 1] = (src[si + 1] as f32 * a + data[di + 1] as f32 * inv) as u8;
+                        data[di + 2] = (src[si + 2] as f32 * a + data[di + 2] as f32 * inv) as u8;
+                        data[di + 3] = 255;
+                    }
                 }
             }
-            Orientation::Portrait => {
-                let m = 10.0;
-                let inner_w = w as f32 - m * 2.0;
-                let inner_h = h as f32 - m * 2.0;
+            return;
+        }
 
-                if has_bg {
-                    fill_rect(pixmap, m, m, inner_w, inner_h, rgba(PANEL_TINT));
-                    draw_frame_outline(pixmap, m, m, inner_w, inner_h);
+        // Clean Tech Noir placeholder when no image/GIF is selected yet
+        let lang = cfg.general.language;
+        fill_rect(pixmap, x + 1.0, y + 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0), Color::from_rgba8(10, 12, 15, 255));
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        // Subtle geometric mountain/horizon emblem
+        let iw = (w * 0.24).clamp(32.0, 72.0);
+        let ih = (iw * 0.62).clamp(20.0, 44.0);
+        let ix = cx - iw * 0.5;
+        let iy = cy - ih * 0.5 - 12.0;
+        draw_frame_outline(pixmap, ix, iy, iw, ih);
+        let mut pb = PathBuilder::new();
+        pb.move_to(ix + 5.0, iy + ih - 5.0);
+        pb.line_to(ix + iw * 0.38, iy + ih * 0.36);
+        pb.line_to(ix + iw * 0.62, iy + ih * 0.66);
+        pb.line_to(ix + iw * 0.78, iy + ih * 0.44);
+        pb.line_to(ix + iw - 5.0, iy + ih - 5.0);
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(rgba(TICK_MARK));
+            paint.anti_alias = true;
+            let stroke = Stroke { width: 1.5, ..Default::default() };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+
+        let label = if inst.image_path.is_some() {
+            i18n::t(lang, "canvas.image_missing")
+        } else {
+            i18n::t(lang, "canvas.image_placeholder")
+        };
+        let tw = self.measure_text(FontKind::Mono, &label, 14.0);
+        self.draw_text(
+            pixmap,
+            FontKind::Mono,
+            &label,
+            cx - tw * 0.5,
+            iy + ih + 24.0,
+            14.0,
+            TXT_MUTED,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_widget_clock(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+        inst: &WidgetInstance,
+    ) {
+        let lang = cfg.general.language;
+        let pad = if w < 360.0 || h < 130.0 { 16.0 } else { 24.0 };
+        let px = x + pad;
+        let inner_w = (w - pad * 2.0).max(40.0);
+
+        if h >= 140.0 {
+            draw_led_square(pixmap, px, y + pad, SIGNAL_MINT);
+            self.draw_text(
+                pixmap,
+                FontKind::Sans,
+                &i18n::t(lang, "canvas.clock_header"),
+                px + 16.0,
+                y + pad + 10.0,
+                14.0,
+                TXT_MUTED,
+            );
+        }
+
+        let sec_reserve = if inst.show_seconds && w >= 260.0 { 0.78 } else { 0.96 };
+        let max_by_w = (inner_w * sec_reserve) / 3.05;
+        let max_by_h = if h >= 150.0 { h * 0.44 } else { h * 0.64 };
+        let time_size = max_by_w.min(max_by_h).clamp(32.0, 175.0);
+
+        let time_y = if h >= 150.0 {
+            y + h * 0.52 + time_size * 0.14
+        } else {
+            y + h * 0.5 + time_size * 0.34
+        };
+
+        self.draw_text(
+            pixmap,
+            FontKind::Mono,
+            &snap.clock.time_str,
+            px - 2.0,
+            time_y,
+            time_size,
+            TXT_PRIMARY,
+        );
+
+        if inst.show_seconds && w >= 260.0 {
+            let sec_x = px + self.measure_text(FontKind::Mono, &snap.clock.time_str, time_size) + 8.0;
+            let sec_size = (time_size * 0.32).clamp(18.0, 54.0);
+            if sec_x + self.measure_text(FontKind::Mono, ":00", sec_size) <= x + w - pad + 4.0 {
+                self.draw_text(
+                    pixmap,
+                    FontKind::Mono,
+                    &format!(":{}", snap.clock.seconds_str),
+                    sec_x,
+                    time_y - 2.0,
+                    sec_size,
+                    SIGNAL_MINT,
+                );
+            }
+        }
+
+        if h >= 155.0 {
+            let date_size = (h * 0.095).min(w * 0.055).clamp(15.0, 30.0);
+            self.draw_text(
+                pixmap,
+                FontKind::Sans,
+                &truncate(&snap.clock.date_line(lang), ((inner_w / (date_size * 0.55)) as usize).max(12)),
+                px,
+                (time_y + date_size + 18.0).min(y + h - pad),
+                date_size,
+                TXT_SECONDARY,
+            );
+        }
+    }
+
+    fn draw_widget_weather(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+    ) {
+        let lang = cfg.general.language;
+        let pad = if h < 140.0 { 16.0 } else { 24.0 };
+        let px = x + pad;
+        let inner_w = (w - pad * 2.0).max(60.0);
+
+        let temp = snap
+            .weather
+            .temperature_c
+            .map(|t| format!("{t:.1}°"))
+            .unwrap_or_else(|| "--°".to_string());
+        let hum = snap
+            .weather
+            .humidity_pct
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "--".into());
+        let wind = snap
+            .weather
+            .wind_kmh
+            .map(|v| format!("{v:.0}"))
+            .unwrap_or_else(|| "--".into());
+        let extra = i18n::t_args(
+            lang,
+            "canvas.weather_extra",
+            &[("humidity", &hum), ("wind", &wind)],
+        );
+        let cond = snap.weather.condition_label(lang);
+
+        if h <= 145.0 {
+            // Compact horizontal strip
+            self.draw_text(
+                pixmap,
+                FontKind::Sans,
+                &truncate(&snap.weather.city.to_uppercase(), 20),
+                px,
+                y + pad + 11.0,
+                13.0,
+                TXT_MUTED,
+            );
+            let temp_size = (h * 0.44).min(w * 0.14).clamp(32.0, 54.0);
+            self.draw_text(
+                pixmap,
+                FontKind::Mono,
+                &temp,
+                px - 2.0,
+                y + h - pad - 4.0,
+                temp_size,
+                TXT_PRIMARY,
+            );
+            self.draw_text_right(
+                pixmap,
+                FontKind::Sans,
+                &truncate(&cond, 18),
+                px + inner_w,
+                y + h * 0.50,
+                19.0,
+                SIGNAL_MINT,
+            );
+            if w >= 290.0 {
+                self.draw_text_right(
+                    pixmap,
+                    FontKind::Mono,
+                    &extra,
+                    px + inner_w,
+                    y + h - pad - 4.0,
+                    14.0,
+                    TXT_SECONDARY,
+                );
+            }
+        } else {
+            // Tall weather block
+            draw_led_square(pixmap, px, y + pad, SIGNAL_MINT);
+            self.draw_text(
+                pixmap,
+                FontKind::Sans,
+                &truncate(&snap.weather.city.to_uppercase(), 22),
+                px + 16.0,
+                y + pad + 10.0,
+                15.0,
+                TXT_MUTED,
+            );
+            let temp_size = (h * 0.34).min(inner_w * 0.28).clamp(44.0, 112.0);
+            let temp_y = y + h * 0.48 + temp_size * 0.16;
+            self.draw_text(pixmap, FontKind::Mono, &temp, px - 2.0, temp_y, temp_size, TXT_PRIMARY);
+            self.draw_text(
+                pixmap,
+                FontKind::Sans,
+                &truncate(&cond, 20),
+                px,
+                (temp_y + 42.0).min(y + h - 54.0),
+                (h * 0.11).clamp(20.0, 32.0),
+                SIGNAL_MINT,
+            );
+            draw_hline(pixmap, px, y + h - 42.0, inner_w, rgba(GRID_LINE));
+            self.draw_text(
+                pixmap,
+                FontKind::Mono,
+                &extra,
+                px,
+                y + h - 16.0,
+                16.0,
+                TXT_SECONDARY,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_widget_sysmon(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+        inst: &WidgetInstance,
+    ) {
+        let lang = cfg.general.language;
+        let pad = if w < 360.0 { 16.0 } else { 24.0 };
+        let px = x + pad;
+        let bw = (w - pad * 2.0).max(80.0);
+        let segs = ((bw / 15.0) as usize).clamp(10, 36);
+
+        draw_led_square(pixmap, px, y + pad, SIGNAL_MINT);
+        self.draw_text(
+            pixmap,
+            FontKind::Sans,
+            &i18n::t(lang, "canvas.system_header"),
+            px + 16.0,
+            y + pad + 10.0,
+            14.0,
+            TXT_MUTED,
+        );
+
+        let show_trace = inst.show_trace && h >= 295.0;
+        let show_net = h >= 250.0;
+        let footer_h = if show_net { 48.0 } else { 12.0 };
+        let trace_h = if show_trace { 46.0 } else { 0.0 };
+        let usable_top = y + pad + 32.0;
+        let usable_h = (h - (usable_top - y) - footer_h - trace_h).max(110.0);
+        let row_step = usable_h / 3.0;
+        let bar_h = (row_step * 0.28).clamp(10.0, 18.0);
+        let lbl_size = if w < 350.0 { 15.0 } else { 18.0 };
+        let val_size = if w < 350.0 { 17.0 } else { 21.0 };
+
+        // Row 1: CPU
+        let r1 = usable_top + 18.0;
+        self.draw_text(pixmap, FontKind::Sans, "CPU", px, r1, lbl_size, TXT_SECONDARY);
+        let cpu_val = match snap.sysmon.cpu_temp {
+            Some(t) if w >= 320.0 => format!("{:.0}%  {t:.0}°C", snap.sysmon.cpu_usage),
+            _ => format!("{:.0}%", snap.sysmon.cpu_usage),
+        };
+        self.draw_text_right(pixmap, FontKind::Mono, &cpu_val, px + bw, r1, val_size, TXT_PRIMARY);
+        draw_segmented_bar(
+            pixmap,
+            px,
+            r1 + 10.0,
+            bw,
+            bar_h,
+            segs,
+            snap.sysmon.cpu_usage / 100.0,
+            load_color(snap.sysmon.cpu_usage),
+        );
+
+        let mut offset_after_cpu = 0.0;
+        if show_trace {
+            draw_cpu_trace(pixmap, px, r1 + 10.0 + bar_h + 10.0, bw, trace_h - 12.0, &snap.sysmon.cpu_history);
+            offset_after_cpu = trace_h;
+        }
+
+        // Row 2: GPU
+        let r2 = r1 + row_step + offset_after_cpu;
+        self.draw_text(pixmap, FontKind::Sans, "GPU", px, r2, lbl_size, TXT_SECONDARY);
+        let gpu_val = match (snap.sysmon.gpu_usage, snap.sysmon.gpu_temp) {
+            (Some(u), Some(t)) if w >= 320.0 => format!("{u:.0}%  {t:.0}°C"),
+            (Some(u), _) => format!("{u:.0}%"),
+            (None, Some(t)) => format!("{t:.0}°C"),
+            _ => "--".to_string(),
+        };
+        self.draw_text_right(pixmap, FontKind::Mono, &gpu_val, px + bw, r2, val_size, TXT_PRIMARY);
+        draw_segmented_bar(
+            pixmap,
+            px,
+            r2 + 10.0,
+            bw,
+            bar_h,
+            segs,
+            snap.sysmon.gpu_usage.unwrap_or(0.0) / 100.0,
+            load_color(snap.sysmon.gpu_usage.unwrap_or(0.0)),
+        );
+
+        // Row 3: RAM
+        let r3 = r2 + row_step;
+        self.draw_text(pixmap, FontKind::Sans, "RAM", px, r3, lbl_size, TXT_SECONDARY);
+        let ram_val = if w >= 340.0 {
+            format!("{:.1}/{:.0} GB", snap.sysmon.ram_used_gb, snap.sysmon.ram_total_gb)
+        } else {
+            format!("{:.0}%", snap.sysmon.ram_percent)
+        };
+        self.draw_text_right(pixmap, FontKind::Mono, &ram_val, px + bw, r3, val_size - 1.0, TXT_PRIMARY);
+        draw_segmented_bar(
+            pixmap,
+            px,
+            r3 + 10.0,
+            bw,
+            bar_h,
+            segs,
+            snap.sysmon.ram_percent / 100.0,
+            load_color(snap.sysmon.ram_percent),
+        );
+
+        if show_net {
+            let net_y = y + h - 18.0;
+            draw_hline(pixmap, px, net_y - 26.0, bw, rgba(GRID_LINE));
+            let net_size = if w < 350.0 { 14.0 } else { 17.0 };
+            self.draw_text(
+                pixmap,
+                FontKind::Mono,
+                &format!("DL {}", format_rate(snap.sysmon.net_down_kbps)),
+                px,
+                net_y,
+                net_size,
+                SIGNAL_MINT,
+            );
+            self.draw_text_right(
+                pixmap,
+                FontKind::Mono,
+                &format!("UL {}", format_rate(snap.sysmon.net_up_kbps)),
+                px + bw,
+                net_y,
+                net_size,
+                SIGNAL_ICE,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_widget_media(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+        inst: &WidgetInstance,
+    ) {
+        let lang = cfg.general.language;
+        let play_col = if snap.media.is_playing { SIGNAL_MINT } else { TXT_MUTED };
+        let pad = if h <= 130.0 { 18.0 } else { 24.0 };
+        let px = x + pad;
+
+        if h <= 145.0 || inst.compact {
+            let cy = y + h * 0.5;
+            draw_media_glyph(pixmap, px, cy - 8.0, 16.0, snap.media.is_playing, play_col);
+            let mut text_x = px + 28.0;
+            if w >= 420.0 {
+                let lbl = i18n::t(lang, "canvas.media_short");
+                self.draw_text(pixmap, FontKind::Sans, &lbl, text_x, cy + 5.0, 14.0, TXT_MUTED);
+                text_x += self.measure_text(FontKind::Sans, &lbl, 14.0) + 18.0;
+            }
+            let max_chars = (((x + w - pad - text_x) / 10.5) as usize).max(12);
+            self.draw_text(
+                pixmap,
+                FontKind::Sans,
+                &truncate(&snap.media.display_line(lang), max_chars),
+                text_x,
+                cy + 7.0,
+                (h * 0.22).clamp(17.0, 24.0),
+                TXT_PRIMARY,
+            );
+        } else {
+            let status_txt = if snap.media.is_playing {
+                i18n::t(lang, "canvas.media_playing")
+            } else {
+                i18n::t(lang, "canvas.media_paused")
+            };
+            draw_media_glyph(pixmap, px, y + pad, 16.0, snap.media.is_playing, play_col);
+            self.draw_text(pixmap, FontKind::Sans, &status_txt, px + 26.0, y + pad + 13.0, 15.0, play_col);
+            draw_hline(pixmap, px, y + pad + 28.0, (w - pad * 2.0).max(40.0), rgba(GRID_LINE));
+
+            let idle_title = i18n::t(lang, "canvas.media_idle");
+            let idle_hint = i18n::t(lang, "canvas.media_hint");
+            let title = if snap.media.title.is_empty() { idle_title.as_str() } else { &snap.media.title };
+            let artist = if snap.media.artist.is_empty() { idle_hint.as_str() } else { &snap.media.artist };
+            let t_size = (h * 0.20).min(w * 0.08).clamp(24.0, 54.0);
+            let a_size = (t_size * 0.58).clamp(16.0, 30.0);
+            let max_t = (((w - pad * 2.0) / (t_size * 0.56)) as usize).max(10);
+            let max_a = (((w - pad * 2.0) / (a_size * 0.56)) as usize).max(14);
+            self.draw_text(pixmap, FontKind::Sans, &truncate(title, max_t), px, y + h * 0.58, t_size, TXT_PRIMARY);
+            self.draw_text(pixmap, FontKind::Sans, &truncate(artist, max_a), px, y + h * 0.58 + a_size + 18.0, a_size, TXT_SECONDARY);
+        }
+    }
+
+    fn draw_widget_bambu(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+    ) {
+        let lang = cfg.general.language;
+        let pad = if w < 380.0 { 16.0 } else { 24.0 };
+        let px = x + pad;
+        let bw = (w - pad * 2.0).max(80.0);
+        let header = if cfg.bambulab.printer_name.is_empty() {
+            "BAMBU LAB X2D"
+        } else {
+            &cfg.bambulab.printer_name
+        };
+
+        if !cfg.bambulab.enabled && !cfg.general.demo_mode {
+            draw_led_square(pixmap, px, y + pad, TXT_MUTED);
+            self.draw_text(pixmap, FontKind::Sans, &header.to_uppercase(), px + 16.0, y + pad + 10.0, 14.0, TXT_MUTED);
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_off"), px, y + h * 0.50, 24.0, TXT_SECONDARY);
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_hint_1"), px, y + h * 0.50 + 32.0, 16.0, TXT_MUTED);
+            return;
+        }
+
+        let b = &snap.bambulab;
+        let state_col = bambu_state_color(&b.gcode_state);
+        draw_led_square(pixmap, px, y + pad, state_col);
+        self.draw_text(pixmap, FontKind::Sans, &header.to_uppercase(), px + 16.0, y + pad + 10.0, 14.0, TXT_MUTED);
+
+        let st_size = (h * 0.11).min(w * 0.08).clamp(22.0, 44.0);
+        let pct_size = (st_size * 1.18).clamp(26.0, 54.0);
+        let st_y = y + pad + 26.0 + st_size;
+        self.draw_text(pixmap, FontKind::Sans, &b.status_label(lang), px, st_y, st_size, state_col);
+        self.draw_text_right(pixmap, FontKind::Mono, &format!("{}%", b.mc_percent), px + bw, st_y + 2.0, pct_size, TXT_PRIMARY);
+
+        let segs = ((bw / 15.0) as usize).clamp(12, 36);
+        let bar_y = st_y + 16.0;
+        draw_segmented_bar(pixmap, px, bar_y, bw, 18.0, segs, b.mc_percent as f32 / 100.0, state_col);
+
+        let job = if b.subtask_name.is_empty() {
+            i18n::t(lang, "canvas.bambu_no_job")
+        } else {
+            truncate(&b.subtask_name, ((bw / 11.0) as usize).max(16))
+        };
+        let job_y = bar_y + 46.0;
+        if job_y < y + h - 24.0 {
+            self.draw_text(pixmap, FontKind::Sans, &job, px, job_y, 19.0, TXT_PRIMARY);
+        }
+
+        let l_cur = b.layer_num.to_string();
+        let l_tot = b.total_layer_num.to_string();
+        let rem = b.format_remaining();
+        let meta = i18n::t_args(
+            lang,
+            "canvas.bambu_meta",
+            &[("layer", &l_cur), ("total", &l_tot), ("remaining", &rem)],
+        );
+        let meta_y = job_y + 30.0;
+        if meta_y < y + h - 14.0 {
+            self.draw_text(pixmap, FontKind::Mono, &truncate(&meta, ((bw / 9.5) as usize).max(18)), px, meta_y, 15.0, TXT_SECONDARY);
+        }
+
+        if h >= 285.0 {
+            let therm_y = meta_y + 24.0;
+            draw_hline(pixmap, px, therm_y, bw, rgba(GRID_LINE));
+            let na = format!("{:.0}", b.nozzle_temp);
+            let nb = format!("{:.0}", b.nozzle_temp_2.unwrap_or(b.nozzle_target));
+            let nozzle = i18n::t_args(lang, "canvas.bambu_nozzle", &[("a", &na), ("b", &nb)]);
+            self.draw_text(pixmap, FontKind::Mono, &nozzle, px, therm_y + 32.0, 18.0, TXT_PRIMARY);
+
+            let bed_s = format!("{:.0}", b.bed_temp);
+            let bed_ch = if let Some(ch) = b.chamber_temp {
+                let ch_s = format!("{ch:.0}");
+                i18n::t_args(lang, "canvas.bambu_bed_chamber", &[("bed", &bed_s), ("chamber", &ch_s)])
+            } else {
+                let tgt_s = format!("{:.0}", b.bed_target);
+                i18n::t_args(lang, "canvas.bambu_bed", &[("bed", &bed_s), ("target", &tgt_s)])
+            };
+            self.draw_text(pixmap, FontKind::Mono, &truncate(&bed_ch, ((bw / 9.0) as usize).max(18)), px, therm_y + 62.0, 15.0, TXT_SECONDARY);
+
+            if let Some(ams) = &b.ams_active_tray {
+                if y + h - 18.0 > therm_y + 82.0 {
+                    self.draw_text(pixmap, FontKind::Mono, ams, px, y + h - 18.0, 16.0, SIGNAL_MINT);
                 }
+            }
+        }
+    }
 
-                let mut y = m;
-                let h_clock = 326.0;
-                self.draw_clock_weather_zone(pixmap, m, y, inner_w, h_clock, cfg, snap, false);
-                y += h_clock;
-                draw_hline(pixmap, m, y, inner_w, rgba(GRID_LINE));
+    fn draw_widget_wow(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+    ) {
+        let lang = cfg.general.language;
+        let pad = if w < 380.0 { 16.0 } else { 24.0 };
+        let px = x + pad;
+        let bw = (w - pad * 2.0).max(80.0);
+        let wow = &snap.wow;
 
-                let h_sys = if show_bambu { 344.0 } else { 540.0 };
-                self.draw_sysmon_zone(pixmap, m, y, inner_w, h_sys, cfg, snap, !show_bambu);
-                y += h_sys;
+        if !cfg.wow.enabled && !cfg.general.demo_mode {
+            draw_led_square(pixmap, px, y + pad, TXT_MUTED);
+            self.draw_text(pixmap, FontKind::Sans, "WOW BRIDGE", px + 16.0, y + pad + 10.0, 14.0, TXT_MUTED);
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_off"), px, y + h * 0.50, 24.0, TXT_SECONDARY);
+            return;
+        }
 
-                if show_bambu {
-                    draw_hline(pixmap, m, y, inner_w, rgba(GRID_LINE));
-                    let h_bambu = 410.0;
-                    self.draw_bambu_zone(pixmap, m, y, inner_w, h_bambu, cfg, snap);
-                    y += h_bambu;
-                }
+        let src_col = match wow.source {
+            crate::plugins::wow::WowDataSource::LivePixel => SIGNAL_MINT,
+            crate::plugins::wow::WowDataSource::SavedVariables => SIGNAL_ICE,
+            crate::plugins::wow::WowDataSource::None => TXT_MUTED,
+        };
+        let char_hdr = if wow.char_name.is_empty() {
+            "WOW BRIDGE".to_string()
+        } else if wow.level > 0 {
+            format!("{}  LVL {}", wow.char_name.to_uppercase(), wow.level)
+        } else {
+            wow.char_name.to_uppercase()
+        };
+        draw_led_square(pixmap, px, y + pad, src_col);
+        self.draw_text(pixmap, FontKind::Sans, &truncate(&char_hdr, 20), px + 16.0, y + pad + 10.0, 14.0, TXT_SECONDARY);
+        self.draw_text_right(pixmap, FontKind::Mono, &wow.source.badge_label(lang), px + bw, y + pad + 10.0, 13.0, src_col);
 
-                if cfg.widgets.media && y + 90.0 <= m + inner_h {
-                    draw_hline(pixmap, m, y, inner_w, rgba(GRID_LINE));
-                    let play_col = if snap.media.is_playing {
-                        SIGNAL_MINT
-                    } else {
-                        TXT_MUTED
-                    };
-                    draw_media_glyph(pixmap, m + 24.0, y + 26.0, 14.0, snap.media.is_playing, play_col);
-                    self.draw_text(
-                        pixmap,
-                        FontKind::Sans,
-                        &i18n::t(lang, "canvas.media_header"),
-                        m + 50.0,
-                        y + 39.0,
-                        14.0,
-                        TXT_MUTED,
-                    );
-                    self.draw_text(
-                        pixmap,
-                        FontKind::Sans,
-                        &truncate(&snap.media.display_line(lang), 28),
-                        m + 24.0,
-                        y + 82.0,
-                        23.0,
-                        TXT_PRIMARY,
-                    );
-                }
+        let gold_str = format_gold(wow.money_copper);
+        let gold_size = (bw * 0.13).min(h * 0.20).clamp(26.0, 56.0);
+        let gold_y = y + pad + 34.0 + gold_size;
+        self.draw_text(pixmap, FontKind::Mono, &gold_str, px, gold_y, gold_size, SIGNAL_AMBER);
+
+        let delta = wow.session_delta_copper();
+        let delta_fmt = format_gold_delta(delta);
+        let delta_col = if delta > 0 { SIGNAL_MINT } else if delta < 0 { SIGNAL_RED } else { TXT_MUTED };
+        self.draw_text(
+            pixmap,
+            FontKind::Mono,
+            &i18n::t_args(lang, "canvas.wow_session", &[("delta", &delta_fmt)]),
+            px,
+            gold_y + 28.0,
+            17.0,
+            delta_col,
+        );
+
+        if h >= 220.0 {
+            let segs = ((bw / 16.0) as usize).clamp(10, 28);
+            let bag_y = gold_y + 62.0;
+            draw_hline(pixmap, px, bag_y - 22.0, bw, rgba(GRID_LINE));
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.wow_bags_short"), px, bag_y, 14.0, TXT_MUTED);
+            self.draw_text_right(pixmap, FontKind::Mono, &format!("{} / {}", wow.bag_free, wow.bag_total), px + bw, bag_y, 18.0, TXT_PRIMARY);
+            draw_segmented_bar(pixmap, px, bag_y + 10.0, bw, 14.0, segs, wow.bag_used_frac(), SIGNAL_MINT);
+
+            let dur_y = bag_y + 54.0;
+            if dur_y + 24.0 <= y + h - 8.0 {
+                let dur_col = if wow.durability_pct < 30 { SIGNAL_RED } else if wow.durability_pct < 60 { SIGNAL_AMBER } else { SIGNAL_MINT };
+                self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.wow_durability"), px, dur_y, 14.0, TXT_MUTED);
+                self.draw_text_right(pixmap, FontKind::Mono, &format!("{}%", wow.durability_pct), px + bw, dur_y, 18.0, TXT_PRIMARY);
+                draw_segmented_bar(pixmap, px, dur_y + 10.0, bw, 14.0, segs, wow.durability_pct as f32 / 100.0, dur_col);
             }
         }
     }
@@ -1418,384 +2060,6 @@ impl DashboardRenderer {
                     );
                 }
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_clock_weather_zone(
-        &self,
-        pixmap: &mut Pixmap,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        cfg: &AppConfig,
-        snap: &DashboardSnapshot,
-        wide: bool,
-    ) {
-        let lang = cfg.general.language;
-        let px = x + 26.0;
-        let inner_w = w - 52.0;
-
-        if cfg.widgets.clock {
-            draw_led_square(pixmap, px, y + 24.0, SIGNAL_MINT);
-            self.draw_text(
-                pixmap,
-                FontKind::Sans,
-                &i18n::t(lang, "canvas.clock_header"),
-                px + 16.0,
-                y + 34.0,
-                14.0,
-                TXT_MUTED,
-            );
-            let time_size = if wide { 126.0 } else { 88.0 };
-            let time_y = if wide { y + 168.0 } else { y + 128.0 };
-            self.draw_text(
-                pixmap,
-                FontKind::Mono,
-                &snap.clock.time_str,
-                px - 4.0,
-                time_y,
-                time_size,
-                TXT_PRIMARY,
-            );
-            let sec_x = px + self.measure_text(FontKind::Mono, &snap.clock.time_str, time_size) + 8.0;
-            self.draw_text(
-                pixmap,
-                FontKind::Mono,
-                &format!(":{}", snap.clock.seconds_str),
-                sec_x,
-                time_y - 4.0,
-                if wide { 38.0 } else { 28.0 },
-                SIGNAL_MINT,
-            );
-            self.draw_text(
-                pixmap,
-                FontKind::Sans,
-                &snap.clock.date_line(lang),
-                px,
-                time_y + 44.0,
-                if wide { 24.0 } else { 20.0 },
-                TXT_SECONDARY,
-            );
-        }
-
-        if cfg.widgets.weather {
-            let wy = y + h - 122.0;
-            draw_hline(pixmap, px, wy - 14.0, inner_w, rgba(GRID_LINE));
-            let temp = snap
-                .weather
-                .temperature_c
-                .map(|t| format!("{t:.1}°"))
-                .unwrap_or_else(|| "--°".to_string());
-            self.draw_text(
-                pixmap,
-                FontKind::Sans,
-                &snap.weather.city.to_uppercase(),
-                px,
-                wy + 16.0,
-                14.0,
-                TXT_MUTED,
-            );
-            self.draw_text(
-                pixmap,
-                FontKind::Mono,
-                &temp,
-                px - 2.0,
-                wy + 78.0,
-                52.0,
-                TXT_PRIMARY,
-            );
-            let hum = snap
-                .weather
-                .humidity_pct
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "--".into());
-            let wind = snap
-                .weather
-                .wind_kmh
-                .map(|v| format!("{v:.0}"))
-                .unwrap_or_else(|| "--".into());
-            let extra = i18n::t_args(
-                lang,
-                "canvas.weather_extra",
-                &[("humidity", &hum), ("wind", &wind)],
-            );
-            self.draw_text_right(
-                pixmap,
-                FontKind::Sans,
-                &truncate(&snap.weather.condition_label(lang), 18),
-                px + inner_w,
-                wy + 48.0,
-                21.0,
-                SIGNAL_MINT,
-            );
-            self.draw_text_right(
-                pixmap,
-                FontKind::Mono,
-                &extra,
-                px + inner_w,
-                wy + 78.0,
-                15.0,
-                TXT_SECONDARY,
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_sysmon_zone(
-        &self,
-        pixmap: &mut Pixmap,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        cfg: &AppConfig,
-        snap: &DashboardSnapshot,
-        show_trace: bool,
-    ) {
-        let lang = cfg.general.language;
-        let px = x + 26.0;
-        let bw = w - 52.0;
-
-        draw_led_square(pixmap, px, y + 24.0, SIGNAL_MINT);
-        self.draw_text(
-            pixmap,
-            FontKind::Sans,
-            &i18n::t(lang, "canvas.system_header"),
-            px + 16.0,
-            y + 34.0,
-            14.0,
-            TXT_MUTED,
-        );
-        if !cfg.widgets.sysmon {
-            self.draw_text(
-                pixmap,
-                FontKind::Sans,
-                &i18n::t(lang, "canvas.disabled"),
-                px,
-                y + 84.0,
-                20.0,
-                TXT_MUTED,
-            );
-            return;
-        }
-
-        let segs = if bw > 460.0 { 32 } else { 22 };
-
-        // CPU
-        self.draw_text(pixmap, FontKind::Sans, "CPU", px, y + 78.0, 18.0, TXT_SECONDARY);
-        let cpu_val = match snap.sysmon.cpu_temp {
-            Some(t) => format!("{:.0}%  {t:.0}°C", snap.sysmon.cpu_usage),
-            None => format!("{:.0}%", snap.sysmon.cpu_usage),
-        };
-        self.draw_text_right(
-            pixmap,
-            FontKind::Mono,
-            &cpu_val,
-            px + bw,
-            y + 78.0,
-            22.0,
-            TXT_PRIMARY,
-        );
-        draw_segmented_bar(
-            pixmap,
-            px,
-            y + 92.0,
-            bw,
-            16.0,
-            segs,
-            snap.sysmon.cpu_usage / 100.0,
-            load_color(snap.sysmon.cpu_usage),
-        );
-
-        let mut next_y = y + 150.0;
-        if show_trace && h >= 360.0 {
-            draw_cpu_trace(pixmap, px, y + 120.0, bw, 56.0, &snap.sysmon.cpu_history);
-            next_y = y + 214.0;
-        }
-
-        // GPU
-        self.draw_text(pixmap, FontKind::Sans, "GPU", px, next_y, 18.0, TXT_SECONDARY);
-        let gpu_val = match (snap.sysmon.gpu_usage, snap.sysmon.gpu_temp) {
-            (Some(u), Some(t)) => format!("{u:.0}%  {t:.0}°C"),
-            (None, Some(t)) => format!("{t:.0}°C"),
-            _ => "--".to_string(),
-        };
-        self.draw_text_right(pixmap, FontKind::Mono, &gpu_val, px + bw, next_y, 22.0, TXT_PRIMARY);
-        draw_segmented_bar(
-            pixmap,
-            px,
-            next_y + 14.0,
-            bw,
-            16.0,
-            segs,
-            snap.sysmon.gpu_usage.unwrap_or(0.0) / 100.0,
-            load_color(snap.sysmon.gpu_usage.unwrap_or(0.0)),
-        );
-
-        // RAM
-        let ram_y = next_y + 72.0;
-        self.draw_text(pixmap, FontKind::Sans, "RAM", px, ram_y, 18.0, TXT_SECONDARY);
-        self.draw_text_right(
-            pixmap,
-            FontKind::Mono,
-            &format!("{:.1}/{:.0} GB", snap.sysmon.ram_used_gb, snap.sysmon.ram_total_gb),
-            px + bw,
-            ram_y,
-            20.0,
-            TXT_PRIMARY,
-        );
-        draw_segmented_bar(
-            pixmap,
-            px,
-            ram_y + 14.0,
-            bw,
-            16.0,
-            segs,
-            snap.sysmon.ram_percent / 100.0,
-            load_color(snap.sysmon.ram_percent),
-        );
-
-        // Network footer line
-        let net_y = y + h - 30.0;
-        draw_hline(pixmap, px, net_y - 30.0, bw, rgba(GRID_LINE));
-        self.draw_text(
-            pixmap,
-            FontKind::Mono,
-            &format!("DL {}", format_rate(snap.sysmon.net_down_kbps)),
-            px,
-            net_y,
-            18.0,
-            SIGNAL_MINT,
-        );
-        self.draw_text_right(
-            pixmap,
-            FontKind::Mono,
-            &format!("UL {}", format_rate(snap.sysmon.net_up_kbps)),
-            px + bw,
-            net_y,
-            18.0,
-            SIGNAL_ICE,
-        );
-    }
-
-    fn draw_bambu_zone(
-        &self,
-        pixmap: &mut Pixmap,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        cfg: &AppConfig,
-        snap: &DashboardSnapshot,
-    ) {
-        let lang = cfg.general.language;
-        let b = &snap.bambulab;
-        let px = x + 26.0;
-        let bw = w - 52.0;
-        let header = if cfg.bambulab.printer_name.is_empty() {
-            "BAMBU LAB X2D"
-        } else {
-            &cfg.bambulab.printer_name
-        };
-        let state_col = bambu_state_color(&b.gcode_state);
-
-        draw_led_square(pixmap, px, y + 24.0, state_col);
-        self.draw_text(
-            pixmap,
-            FontKind::Sans,
-            &header.to_uppercase(),
-            px + 16.0,
-            y + 34.0,
-            14.0,
-            TXT_MUTED,
-        );
-
-        self.draw_text(
-            pixmap,
-            FontKind::Sans,
-            &b.status_label(lang),
-            px,
-            y + 84.0,
-            32.0,
-            state_col,
-        );
-        self.draw_text_right(
-            pixmap,
-            FontKind::Mono,
-            &format!("{}%", b.mc_percent),
-            px + bw,
-            y + 86.0,
-            38.0,
-            TXT_PRIMARY,
-        );
-
-        draw_segmented_bar(
-            pixmap,
-            px,
-            y + 104.0,
-            bw,
-            18.0,
-            24,
-            b.mc_percent as f32 / 100.0,
-            state_col,
-        );
-
-        let job = if b.subtask_name.is_empty() {
-            i18n::t(lang, "canvas.bambu_no_job")
-        } else {
-            truncate(&b.subtask_name, 28)
-        };
-        self.draw_text(pixmap, FontKind::Sans, &job, px, y + 162.0, 20.0, TXT_PRIMARY);
-
-        let l_cur = b.layer_num.to_string();
-        let l_tot = b.total_layer_num.to_string();
-        let rem = b.format_remaining();
-        let meta = i18n::t_args(
-            lang,
-            "canvas.bambu_meta",
-            &[("layer", &l_cur), ("total", &l_tot), ("remaining", &rem)],
-        );
-        self.draw_text(pixmap, FontKind::Mono, &meta, px, y + 198.0, 16.0, TXT_SECONDARY);
-
-        let therm_y = y + 232.0;
-        draw_hline(pixmap, px, therm_y, bw, rgba(GRID_LINE));
-
-        let na = format!("{:.0}", b.nozzle_temp);
-        let nb = format!("{:.0}", b.nozzle_temp_2.unwrap_or(b.nozzle_target));
-        let nozzle = i18n::t_args(lang, "canvas.bambu_nozzle", &[("a", &na), ("b", &nb)]);
-        self.draw_text(pixmap, FontKind::Mono, &nozzle, px, therm_y + 38.0, 19.0, TXT_PRIMARY);
-
-        let bed_s = format!("{:.0}", b.bed_temp);
-        let bed_ch = if let Some(ch) = b.chamber_temp {
-            let ch_s = format!("{ch:.0}");
-            i18n::t_args(
-                lang,
-                "canvas.bambu_bed_chamber",
-                &[("bed", &bed_s), ("chamber", &ch_s)],
-            )
-        } else {
-            let tgt_s = format!("{:.0}", b.bed_target);
-            i18n::t_args(lang, "canvas.bambu_bed", &[("bed", &bed_s), ("target", &tgt_s)])
-        };
-        self.draw_text(pixmap, FontKind::Mono, &bed_ch, px, therm_y + 72.0, 16.0, TXT_SECONDARY);
-
-        let foot_y = y + h - 30.0;
-        if let Some(ams) = &b.ams_active_tray {
-            self.draw_text(pixmap, FontKind::Mono, ams, px, foot_y, 17.0, SIGNAL_MINT);
-        } else if !b.connected {
-            let conn = i18n::t(lang, "canvas.bambu_connecting");
-            let err = b.last_error.as_deref().unwrap_or(&conn);
-            self.draw_text(
-                pixmap,
-                FontKind::Sans,
-                &truncate(err, 34),
-                px,
-                foot_y,
-                15.0,
-                SIGNAL_AMBER,
-            );
         }
     }
 
