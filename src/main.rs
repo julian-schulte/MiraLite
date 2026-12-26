@@ -1,5 +1,7 @@
+mod autostart;
 mod config;
 mod device;
+mod i18n;
 mod plugins;
 mod renderer;
 mod tray;
@@ -53,11 +55,20 @@ fn main() -> Result<()> {
         return run_test_logo(&config, logo_path);
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Usage: miralite --render-preview <output-dir>"))?;
+        return run_render_preview(&config, out_dir);
+    }
+
     if args.iter().any(|a| a == "--probe-modes") {
         return run_probe_modes(&config);
     }
 
     let headless = args.iter().any(|a| a == "--headless");
+    let start_minimized = args.iter().any(|a| a == "--minimized");
 
     let (config_tx, config_rx) = watch::channel(config.clone());
     let (weather_tx, weather_rx) = watch::channel(WeatherState {
@@ -82,12 +93,21 @@ fn main() -> Result<()> {
     // Weather background task
     {
         let mut cfg_r = config_rx.clone();
+        let w_tx = weather_tx.clone();
         rt.spawn(async move {
             loop {
                 let cfg = cfg_r.borrow().clone();
                 if cfg.widgets.weather {
-                    if let Ok(w) = fetch_weather(&cfg.weather.city, cfg.weather.latitude, cfg.weather.longitude).await {
-                        let _ = weather_tx.send(w);
+                    match fetch_weather(&cfg.weather.city, cfg.weather.latitude, cfg.weather.longitude).await {
+                        Ok(w) => {
+                            let _ = w_tx.send(w);
+                        }
+                        Err(err) => {
+                            let mut cur = w_tx.borrow().clone();
+                            cur.city = cfg.weather.city.clone();
+                            cur.last_error = Some(err.to_string());
+                            let _ = w_tx.send(cur);
+                        }
                     }
                 }
                 let wait = Duration::from_secs(cfg.weather.refresh_minutes.max(5) * 60);
@@ -202,7 +222,9 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 760.0])
+            .with_inner_size([1080.0, 740.0])
+            .with_min_inner_size([860.0, 600.0])
+            .with_visible(!start_minimized)
             .with_title("MiraLite")
             .with_icon(Arc::new(egui::IconData {
                 rgba: icon_rgba,
@@ -216,10 +238,12 @@ fn main() -> Result<()> {
         "MiraLite",
         native_options,
         Box::new(move |cc| {
+            ui::configure_theme(&cc.egui_ctx);
             let tray_handle = match tray::init_tray(
                 cc.egui_ctx.clone(),
                 Arc::clone(&allow_exit_ui),
                 Arc::clone(&carousel_skip_ui),
+                config.general.language,
             ) {
                 Ok(h) => Some(h),
                 Err(e) => {
@@ -232,6 +256,7 @@ fn main() -> Result<()> {
                 config_tx,
                 preview,
                 status,
+                weather_tx.subscribe(),
                 bambu_rx_for_ui(&bambu_tx),
                 wow_tx.subscribe(),
                 active_view_live,
@@ -248,6 +273,89 @@ fn main() -> Result<()> {
 
 fn bambu_rx_for_ui(tx: &watch::Sender<BambuState>) -> watch::Receiver<BambuState> {
     tx.subscribe()
+}
+
+fn build_demo_snapshot(cfg: &AppConfig, mut sysmon: plugins::sysmon::SysmonState) -> DashboardSnapshot {
+    if sysmon.cpu_history.len() < 8 {
+        sysmon.cpu_history = vec![
+            24.0, 28.0, 31.0, 27.0, 35.0, 42.0, 38.0, 46.0, 52.0, 49.0, 44.0, 39.0, 41.0, 55.0,
+            61.0, 58.0, 47.0, 43.0, 36.0, 33.0, 38.0, 45.0, 48.0, 42.0,
+        ];
+        if sysmon.cpu_usage < 1.0 {
+            sysmon.cpu_usage = 42.0;
+        }
+    }
+    if sysmon.cpu_temp.is_none() {
+        sysmon.cpu_temp = Some(54.0);
+    }
+    if sysmon.gpu_usage.is_none() {
+        sysmon.gpu_usage = Some(31.0);
+        sysmon.gpu_temp = Some(48.0);
+    }
+    if sysmon.net_down_kbps < 1.0 {
+        sysmon.net_down_kbps = 14_848.0;
+        sysmon.net_up_kbps = 1_640.0;
+    }
+    DashboardSnapshot {
+        clock: ClockState::now(),
+        sysmon,
+        weather: WeatherState {
+            city: if cfg.weather.city.trim().is_empty() {
+                "Berlin".to_string()
+            } else {
+                cfg.weather.city.clone()
+            },
+            temperature_c: Some(14.5),
+            humidity_pct: Some(62),
+            wind_kmh: Some(11.0),
+            weather_code: Some(1),
+            last_error: None,
+        },
+        media: MediaState {
+            title: "Midnight City".to_string(),
+            artist: "M83".to_string(),
+            is_playing: true,
+        },
+        bambulab: BambuState {
+            printer_name: if cfg.bambulab.printer_name.trim().is_empty() {
+                "Bambu Lab X2D".to_string()
+            } else {
+                cfg.bambulab.printer_name.clone()
+            },
+            connected: true,
+            gcode_state: "RUNNING".to_string(),
+            subtask_name: "MiraLite_DeskStand_v2.3mf".to_string(),
+            mc_percent: 68,
+            remaining_minutes: 34,
+            layer_num: 142,
+            total_layer_num: 210,
+            nozzle_temp: 220.4,
+            nozzle_target: 220.0,
+            nozzle_temp_2: Some(185.0),
+            bed_temp: 55.1,
+            bed_target: 55.0,
+            chamber_temp: Some(37.5),
+            ams_active_tray: Some("AMS #2".to_string()),
+            last_error: None,
+        },
+        wow: WowState {
+            source: plugins::wow::WowDataSource::LivePixel,
+            char_name: "Thrallor".to_string(),
+            realm: "Forever EU".to_string(),
+            class_name: "WARRIOR".to_string(),
+            level: 60,
+            zone: "Stranglethorn Vale".to_string(),
+            sub_zone: "Booty Bay".to_string(),
+            money_copper: 14_825_400,
+            session_start_copper: 14_350_000.into(),
+            bag_free: 18,
+            bag_total: 76,
+            durability_pct: 91,
+            item_level: 72,
+            has_mail: true,
+            in_combat: false,
+        },
+    }
 }
 
 fn render_and_send_loop(
@@ -278,8 +386,17 @@ fn render_and_send_loop(
         let (cw, ch) = cfg.device.orientation.canvas_size();
         bg.ensure_loaded(cfg.background.image_path.as_deref(), cw, ch);
 
-        let (view_to_render, indicator) = if cfg.dashboard.carousel_enabled && !cfg.dashboard.carousel_views.is_empty() {
-            let views = &cfg.dashboard.carousel_views;
+        let (view_to_render, indicator) = if cfg.dashboard.carousel_enabled {
+            let mut views: Vec<DashboardView> = cfg
+                .dashboard
+                .carousel_views
+                .iter()
+                .copied()
+                .filter(|v| v.is_available(&cfg))
+                .collect();
+            if views.is_empty() {
+                views.push(DashboardView::Overview);
+            }
             if carousel_index >= views.len() {
                 carousel_index = 0;
             }
@@ -298,20 +415,29 @@ fn render_and_send_loop(
             (views[carousel_index], Some((carousel_index, views.len())))
         } else {
             last_carousel_switch = Instant::now();
-            (cfg.dashboard.active_view, None)
+            let v = if cfg.dashboard.active_view.is_available(&cfg) {
+                cfg.dashboard.active_view
+            } else {
+                DashboardView::Overview
+            };
+            (v, None)
         };
 
         if let Ok(mut v) = active_view_live.lock() {
             *v = view_to_render;
         }
 
-        let snap = DashboardSnapshot {
-            clock: ClockState::now(),
-            sysmon: sysmon.sample(),
-            weather: weather_rx.borrow().clone(),
-            media: media_rx.borrow().clone(),
-            bambulab: bambu_rx.borrow().clone(),
-            wow: wow_rx.borrow().clone(),
+        let snap = if cfg.general.demo_mode {
+            build_demo_snapshot(&cfg, sysmon.sample())
+        } else {
+            DashboardSnapshot {
+                clock: ClockState::now(),
+                sysmon: sysmon.sample(),
+                weather: weather_rx.borrow().clone(),
+                media: media_rx.borrow().clone(),
+                bambulab: bambu_rx.borrow().clone(),
+                wow: wow_rx.borrow().clone(),
+            }
         };
 
         let canvas = renderer.render_canvas(&cfg, &snap, bg.current_frame(), view_to_render, indicator);
@@ -445,11 +571,11 @@ fn run_test_frame(cfg: &AppConfig, use_mv: bool) -> Result<()> {
             temperature_c: Some(12.3),
             humidity_pct: Some(68),
             wind_kmh: Some(14.0),
-            condition: "Heiter".to_string(),
+            weather_code: Some(1),
             last_error: None,
         },
         media: MediaState {
-            title: "Test-Frame erfolgreich".to_string(),
+            title: "Test Frame OK".to_string(),
             artist: "MiraLite (Rust)".to_string(),
             is_playing: true,
         },
@@ -574,7 +700,7 @@ fn run_diag(cfg: &AppConfig) -> Result<()> {
             temperature_c: Some(12.3),
             humidity_pct: Some(68),
             wind_kmh: Some(14.0),
-            condition: "Heiter".to_string(),
+            weather_code: Some(1),
             last_error: None,
         },
         media: MediaState {
@@ -643,7 +769,7 @@ fn run_probe_modes(cfg: &AppConfig) -> Result<()> {
             temperature_c: Some(12.3),
             humidity_pct: Some(68),
             wind_kmh: Some(14.0),
-            condition: "Heiter".to_string(),
+            weather_code: Some(1),
             last_error: None,
         },
         media: MediaState {
@@ -720,6 +846,39 @@ fn run_probe_modes(cfg: &AppConfig) -> Result<()> {
     log_reply("T5 LOG(0)+STP", dev.read_reply(200));
 
     println!("\n=== PROBE-MODES DONE ===");
+    Ok(())
+}
+
+fn run_render_preview(cfg: &AppConfig, out_dir: &str) -> Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let mut demo_cfg = cfg.clone();
+    demo_cfg.bambulab.enabled = true;
+    demo_cfg.wow.enabled = true;
+    let mut sysmon = SysmonCollector::new();
+    let snap = build_demo_snapshot(&demo_cfg, sysmon.sample());
+    let renderer = DashboardRenderer::new();
+
+    for (idx, view) in DashboardView::ALL.into_iter().enumerate() {
+        let img = renderer.render_canvas(&demo_cfg, &snap, None, view, Some((idx, DashboardView::ALL.len())));
+        let file = std::path::Path::new(out_dir).join(format!("{idx}_{view:?}.png"));
+        img.save(&file)?;
+        println!("Saved {}", file.display());
+    }
+    // Also render adaptive 2-column Overview (Bambu disabled)
+    let mut no_bambu_cfg = demo_cfg.clone();
+    no_bambu_cfg.bambulab.enabled = false;
+    let img2 = renderer.render_canvas(&no_bambu_cfg, &snap, None, DashboardView::Overview, Some((0, 4)));
+    let file2 = std::path::Path::new(out_dir).join("overview_2col.png");
+    img2.save(&file2)?;
+    println!("Saved {}", file2.display());
+
+    // Also render Portrait 480x1280 Overview to verify vertical rhythm
+    let mut portrait_cfg = demo_cfg.clone();
+    portrait_cfg.device.orientation = config::Orientation::Portrait;
+    let img_p = renderer.render_canvas(&portrait_cfg, &snap, None, DashboardView::Overview, Some((0, 6)));
+    let file_p = std::path::Path::new(out_dir).join("overview_portrait.png");
+    img_p.save(&file_p)?;
+    println!("Saved {}", file_p.display());
     Ok(())
 }
 

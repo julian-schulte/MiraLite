@@ -5,6 +5,7 @@
 //! Subscribes to `device/<serial>/report` and requests an initial `pushall`.
 
 use crate::config::BambuConfig;
+use crate::i18n::{self, Language};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -142,17 +143,19 @@ impl BambuState {
         }
     }
 
-    pub fn status_label_de(&self) -> &'static str {
-        match self.gcode_state.as_str() {
-            "RUNNING" => "DRUCKT",
-            "PAUSE" => "PAUSIERT",
-            "FINISH" => "FERTIG",
-            "PREPARE" => "VORBEREITUNG",
-            "FAILED" => "FEHLER",
-            "IDLE" => "BEREIT",
-            _ if !self.connected => "OFFLINE",
-            _ => "BEREIT",
-        }
+    pub fn status_label(&self, lang: Language) -> String {
+        let key = match self.gcode_state.as_str() {
+            "RUNNING" => "bambu_status.running",
+            "PAUSE" => "bambu_status.pause",
+            "FINISH" => "bambu_status.finish",
+            "PREPARE" => "bambu_status.prepare",
+            "FAILED" => "bambu_status.failed",
+            "UNCONFIGURED" => "bambu_status.unconfigured",
+            "IDLE" => "bambu_status.idle",
+            _ if !self.connected => "bambu_status.offline",
+            _ => "bambu_status.idle",
+        };
+        i18n::t(lang, key)
     }
 }
 
@@ -349,7 +352,8 @@ mod tests {
         assert_eq!(st.nozzle_temp_2, Some(185.0));
         assert_eq!(st.chamber_temp, Some(38.4));
         assert_eq!(st.ams_active_tray.as_deref(), Some("AMS #1"));
-        assert_eq!(st.status_label_de(), "DRUCKT");
+        assert_eq!(st.status_label(Language::En), "PRINTING");
+        assert_eq!(st.status_label(Language::De), "DRUCKT");
         assert_eq!(st.format_remaining(), "47m");
     }
 }

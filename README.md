@@ -15,21 +15,22 @@
 | Driver | Custom virtual display driver (`MiraboxVDD`) | **Driverless** standard USB-HID (`hidapi`) |
 | Platforms | Windows | **Windows & macOS** |
 | Privacy | Cloud & bundled runtimes | **100% local** (only optional Open-Meteo weather) |
-| Live Preview | Requires hardware | Works **with or without** a connected D69 |
+| Live Preview | Requires hardware | Works **with or without** a connected D69 (+ Demo Mode) |
 
 ---
 
 ## Features
 
-- **Direct USB-HID Protocol** (`VID 0x2100`, `PID 0x0027`) — reverse-engineered `DRA` 4:2:0 JPEG streaming, brightness control, wake/sleep, automatic 90° rotation, and 5 s keepalive heartbeat (see [PROTOCOL.md](PROTOCOL.md)).
-- **6 Dashboard Views & Carousel Mode** — *Overview*, *Big Clock & Weather*, *Big System Monitor*, *Big Bambu Lab*, *Big Media*, and *Big WoW* in both Landscape (`1280×480`) and Portrait (`480×1280`) with automatic or manual rotation.
+- **Tech Noir Hardware Design** — High-contrast obsidian OLED aesthetic with 1px hairline grids, bundled open-source fonts (*Space Grotesk* + *JetBrains Mono* for jitter-free tabular numerals), segmented LED/LCD meters, and a live CPU oscilloscope trace.
+- **Direct USB-HID Protocol** (`VID 0x2100`, `PID 0x0027`) — Reverse-engineered `DRA` 4:2:0 JPEG streaming, brightness control, wake/sleep, automatic 90° rotation, and 5 s keepalive heartbeat (see [PROTOCOL.md](PROTOCOL.md)).
+- **6 Adaptive Dashboard Views & Carousel** — *Overview* (auto-adapts between 2-column and 3-column layouts), *Clock & Weather*, *System*, *Bambu Lab*, *Media*, and *WoW* in Landscape (`1280×480`) and Portrait (`480×1280`).
+- **Clean Desktop Controller & Settings Menu** — 2-pane navigation (*Display & Preview*, *Core Widgets*, *Settings*), debounced auto-save, live OS **Autostart** (Windows Registry / macOS LaunchAgent), **Start minimized in tray** (`--minimized`), **Close-to-tray** & **Minimize-to-tray**, plus **Developer Options → Demo Mode** for hardware-free previewing.
+- **Multilingual (`i18next`-compatible JSON)** — Crisp English defaults (`locales/en.json`) and complete German translation (`locales/de.json`) with live switching across the desktop UI, D69 display, and system tray menu.
 - **Custom Backgrounds & Animated GIFs** — PNG, JPG, WebP, BMP, and animated GIFs with cover-fit scaling and adjustable dim overlay.
-- **System Monitor** — CPU usage & temperature, RAM, network up/down throughput, and optional NVIDIA GPU metrics (`nvidia-smi`).
-- **Clock & Weather** — Local clock/date plus free Open-Meteo weather (no API key required).
-- **Now Playing Media** — Windows SMTC and macOS Spotify / Apple Music integration.
-- **Bambu Lab X2D / H2D LAN-MQTT** — Direct local TLS connection (`mqtts://<ip>:8883`), dual-extruder temperatures, bed & chamber temps, AMS active tray, print progress, layers, and remaining time.
-- **System Tray & Headless Mode** — Close-to-tray keeps the D69 running silently in the background, or run completely headless via `--headless`.
-- **World of Warcraft Bridge *(Experimental)*** — Included ToS-safe Lua addon (`wow_addon/MiraD69Bridge`) using `SavedVariables` + an experimental top-left live pixel bridge (work in progress).
+- **Core Widgets** — Local clock & date, free Open-Meteo weather (no API key), CPU/RAM/network + optional NVIDIA GPU (`nvidia-smi`), and Now Playing media (Windows SMTC / macOS Spotify & Music).
+- **Optional Plugins (toggleable in Settings):**
+  - **Bambu Lab X2D / H2D LAN-MQTT** — Direct local TLS (`mqtts://<ip>:8883`), dual-extruder temps, bed & chamber temps, AMS active tray, print progress, layers, and ETA.
+  - **World of Warcraft Bridge *(Experimental)*** — Included ToS-safe Lua addon (`wow_addon/MiraD69Bridge`) using `SavedVariables` + an experimental top-left 36-block live pixel bridge.
 
 ---
 
@@ -54,6 +55,9 @@ cargo build --release
 # Launch the desktop app with live preview & system tray
 .\target\release\miralite.exe
 
+# Launch directly hidden in the system tray (used by OS Autostart)
+.\target\release\miralite.exe --minimized
+
 # Run without GUI (background service only)
 .\target\release\miralite.exe --headless
 ```
@@ -67,19 +71,33 @@ cargo build --release
 ./target/release/miralite
 ```
 
-### CLI Diagnostics
+### CLI Diagnostics & Tools
 - `--probe` — List all USB-HID devices and highlight the Mirabox D69.
 - `--test-frame` — Send a sample rendered dashboard frame (`DRA + STP`) and hold keepalive for 5 s.
 - `--test-frame --mv` — Alternative `M_V` framing test.
 - `--diag` — Full init handshake, brightness blink test, and hex dump of the first packet.
 - `--probe-modes` — Cycle through 5 protocol modes for debugging firmware variants.
 - `--test-logo <path.jpg>` — Send a raw `480×1280` 4:2:0 JPEG directly to the panel.
+- `--render-preview <dir>` — Render demo PNG previews of all dashboard views (landscape & portrait) into `<dir>`.
+- `--minimized` — Start hidden in the system tray.
+- `--headless` — Run the display controller without a desktop window.
+
+---
+
+## Localization (`locales/`)
+
+Translations use standard `i18next`-compatible nested JSON with `{{placeholder}}` interpolation:
+
+- `locales/en.json` — English (default / fallback)
+- `locales/de.json` — German
+
+Automated unit tests (`cargo test`) enforce 100% key and placeholder parity across locale files.
 
 ---
 
 ## Configuration
 
-Settings are saved locally on your machine (never committed to Git):
+Settings auto-save locally on your machine (never committed to Git):
 
 - **Windows:** `%APPDATA%\miralite\config.toml`
 - **macOS:** `~/Library/Application Support/miralite/config.toml`
@@ -94,4 +112,5 @@ The reverse-engineered USB-HID command set (`CRT\0\0DIS`, `LIG`, `CONNECT`, `DRA
 
 ## License
 
-MIT License — see `Cargo.toml` for details.
+- **MiraLite:** MIT License — see `Cargo.toml` for details.
+- **Bundled Fonts:** *Space Grotesk* and *JetBrains Mono* under the SIL Open Font License 1.1 (`assets/fonts/OFL-*.txt`).

@@ -1,3 +1,4 @@
+use crate::i18n::{self, Language};
 use std::process::Command;
 
 #[derive(Debug, Clone, Default)]
@@ -8,9 +9,9 @@ pub struct MediaState {
 }
 
 impl MediaState {
-    pub fn display_line(&self) -> String {
+    pub fn display_line(&self, lang: Language) -> String {
         if self.title.is_empty() {
-            "Keine Medienwiedergabe".to_string()
+            i18n::t(lang, "canvas.media_idle")
         } else if self.artist.is_empty() {
             self.title.clone()
         } else {

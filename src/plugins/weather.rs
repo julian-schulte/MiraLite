@@ -1,3 +1,4 @@
+use crate::i18n::{self, Language};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
@@ -7,7 +8,7 @@ pub struct WeatherState {
     pub temperature_c: Option<f32>,
     pub humidity_pct: Option<u8>,
     pub wind_kmh: Option<f32>,
-    pub condition: String,
+    pub weather_code: Option<i32>,
     pub last_error: Option<String>,
 }
 
@@ -18,9 +19,19 @@ impl Default for WeatherState {
             temperature_c: None,
             humidity_pct: None,
             wind_kmh: None,
-            condition: "Lädt...".to_string(),
+            weather_code: None,
             last_error: None,
         }
+    }
+}
+
+impl WeatherState {
+    pub fn condition_label(&self, lang: Language) -> String {
+        let key = match self.weather_code {
+            None => "weather_cond.loading",
+            Some(code) => wmo_condition_key(code),
+        };
+        i18n::t(lang, key)
     }
 }
 
@@ -61,7 +72,7 @@ pub async fn fetch_weather(city: &str, lat: f64, lon: f64) -> Result<WeatherStat
             Err(_) => (city.trim().to_string(), lat, lon),
         }
     } else {
-        ("Standort".to_string(), lat, lon)
+        ("Location".to_string(), lat, lon)
     };
 
     let url = format!(
@@ -84,9 +95,11 @@ pub async fn fetch_weather(city: &str, lat: f64, lon: f64) -> Result<WeatherStat
     Ok(WeatherState {
         city: resolved_name,
         temperature_c: Some(current.temperature_2m),
-        humidity_pct: current.relative_humidity_2m.map(|v| v.round().clamp(0.0, 100.0) as u8),
+        humidity_pct: current
+            .relative_humidity_2m
+            .map(|v| v.round().clamp(0.0, 100.0) as u8),
         wind_kmh: current.wind_speed_10m,
-        condition: wmo_to_german(current.weather_code).to_string(),
+        weather_code: Some(current.weather_code),
         last_error: None,
     })
 }
@@ -94,7 +107,7 @@ pub async fn fetch_weather(city: &str, lat: f64, lon: f64) -> Result<WeatherStat
 async fn resolve_city(client: &reqwest::Client, city: &str) -> Result<(String, f64, f64)> {
     let resp: GeoResponse = client
         .get("https://geocoding-api.open-meteo.com/v1/search")
-        .query(&[("name", city), ("count", "1"), ("language", "de")])
+        .query(&[("name", city), ("count", "1")])
         .send()
         .await?
         .error_for_status()?
@@ -109,22 +122,22 @@ async fn resolve_city(client: &reqwest::Client, city: &str) -> Result<(String, f
     Ok((first.name, first.latitude, first.longitude))
 }
 
-fn wmo_to_german(code: i32) -> &'static str {
+fn wmo_condition_key(code: i32) -> &'static str {
     match code {
-        0 => "Klar",
-        1 => "Heiter",
-        2 => "Leicht bewölkt",
-        3 => "Bedeckt",
-        45 | 48 => "Nebel",
-        51 | 53 | 55 => "Nieselregen",
-        56 | 57 => "Gefr. Niesel",
-        61 | 63 | 65 => "Regen",
-        66 | 67 => "Eisregen",
-        71 | 73 | 75 | 77 => "Schnee",
-        80 | 81 | 82 => "Schauer",
-        85 | 86 => "Schneeschauer",
-        95 => "Gewitter",
-        96 | 99 => "Starkes Gewitter",
-        _ => "Unbekannt",
+        0 => "weather_cond.clear",
+        1 => "weather_cond.mostly_clear",
+        2 => "weather_cond.partly_cloudy",
+        3 => "weather_cond.overcast",
+        45 | 48 => "weather_cond.fog",
+        51 | 53 | 55 => "weather_cond.drizzle",
+        56 | 57 => "weather_cond.freezing_drizzle",
+        61 | 63 | 65 => "weather_cond.rain",
+        66 | 67 => "weather_cond.freezing_rain",
+        71 | 73 | 75 | 77 => "weather_cond.snow",
+        80 | 81 | 82 => "weather_cond.showers",
+        85 | 86 => "weather_cond.snow_showers",
+        95 => "weather_cond.thunderstorm",
+        96 | 99 => "weather_cond.heavy_thunderstorm",
+        _ => "weather_cond.unknown",
     }
 }

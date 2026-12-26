@@ -5,6 +5,7 @@ use sysinfo::{Components, Networks, System};
 #[derive(Debug, Clone, Default)]
 pub struct SysmonState {
     pub cpu_usage: f32,
+    pub cpu_history: Vec<f32>,
     pub cpu_temp: Option<f32>,
     pub gpu_temp: Option<f32>,
     pub gpu_usage: Option<f32>,
@@ -22,6 +23,7 @@ pub struct SysmonCollector {
     last_sample: Instant,
     last_gpu_poll: Instant,
     cached_gpu: (Option<f32>, Option<f32>),
+    cpu_history: Vec<f32>,
 }
 
 impl SysmonCollector {
@@ -38,6 +40,7 @@ impl SysmonCollector {
             last_sample: Instant::now(),
             last_gpu_poll: Instant::now() - Duration::from_secs(10),
             cached_gpu: (None, None),
+            cpu_history: Vec::with_capacity(48),
         }
     }
 
@@ -85,8 +88,14 @@ impl SysmonCollector {
             self.last_gpu_poll = Instant::now();
         }
 
+        if self.cpu_history.len() >= 48 {
+            self.cpu_history.remove(0);
+        }
+        self.cpu_history.push(cpu_usage.clamp(0.0, 100.0));
+
         SysmonState {
             cpu_usage,
+            cpu_history: self.cpu_history.clone(),
             cpu_temp,
             gpu_temp: self.cached_gpu.0,
             gpu_usage: self.cached_gpu.1,

@@ -2,6 +2,7 @@
 //! so closing the main window minimizes `MiraLite` to the background tray
 //! while keeping the D69SE display alive.
 
+use crate::i18n::{self, Language};
 use anyhow::{Context, Result};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +15,17 @@ const WINDOW_TITLE: &str = "MiraLite";
 
 pub struct TrayHandle {
     _tray: TrayIcon,
+    show_item: MenuItem,
+    next_item: MenuItem,
+    quit_item: MenuItem,
+}
+
+impl TrayHandle {
+    pub fn set_language(&self, lang: Language) {
+        self.show_item.set_text(i18n::t(lang, "tray.show"));
+        self.next_item.set_text(i18n::t(lang, "tray.next_dashboard"));
+        self.quit_item.set_text(i18n::t(lang, "tray.quit"));
+    }
 }
 
 /// Generates a crisp 32×32 RGBA icon representing the D69 display with a live status dot.
@@ -140,11 +152,12 @@ pub fn init_tray(
     ctx: egui::Context,
     allow_exit: Arc<AtomicBool>,
     carousel_skip: Arc<AtomicU64>,
+    lang: Language,
 ) -> Result<TrayHandle> {
     let menu = Menu::new();
-    let show_item = MenuItem::new("Fenster anzeigen", true, None);
-    let next_item = MenuItem::new("Nächstes Dashboard", true, None);
-    let quit_item = MenuItem::new("Beenden", true, None);
+    let show_item = MenuItem::new(i18n::t(lang, "tray.show"), true, None);
+    let next_item = MenuItem::new(i18n::t(lang, "tray.next_dashboard"), true, None);
+    let quit_item = MenuItem::new(i18n::t(lang, "tray.quit"), true, None);
 
     let show_id = show_item.id().clone();
     let next_id = next_item.id().clone();
@@ -202,7 +215,12 @@ pub fn init_tray(
         std::thread::sleep(Duration::from_millis(50));
     });
 
-    Ok(TrayHandle { _tray: tray })
+    Ok(TrayHandle {
+        _tray: tray,
+        show_item,
+        next_item,
+        quit_item,
+    })
 }
 
 #[cfg(test)]

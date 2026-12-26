@@ -10,6 +10,7 @@
 //!    - Block 34: End-Sync Cyan   `RGB(0, 255, 255)`
 //!    - Block 35: End-Sync Yellow `RGB(255, 255, 0)`
 
+use crate::i18n::{self, Language};
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
@@ -26,12 +27,13 @@ pub enum WowDataSource {
 }
 
 impl WowDataSource {
-    pub fn badge_label(self) -> &'static str {
-        match self {
-            WowDataSource::None => "WARTE",
-            WowDataSource::SavedVariables => "SAVED",
-            WowDataSource::LivePixel => "LIVE",
-        }
+    pub fn badge_label(self, lang: Language) -> String {
+        let key = match self {
+            WowDataSource::None => "wow_source.none",
+            WowDataSource::SavedVariables => "wow_source.saved",
+            WowDataSource::LivePixel => "wow_source.live",
+        };
+        i18n::t(lang, key)
     }
 }
 

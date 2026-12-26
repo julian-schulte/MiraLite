@@ -1,3 +1,4 @@
+use crate::i18n::{self, Language};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,36 @@ impl Default for BambuConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    /// UI and display language (`en` default, `de` German).
+    pub language: Language,
+    /// Launch MiraLite automatically on OS login.
+    pub autostart: bool,
+    /// Start hidden in the system tray (used with autostart / `--minimized`).
+    pub start_minimized: bool,
+    /// Closing the window (`X`) hides to system tray instead of exiting.
+    pub close_to_tray: bool,
+    /// Minimizing the window (`_`) hides to system tray instead of the taskbar.
+    pub minimize_to_tray: bool,
+    /// Show realistic sample telemetry in the preview (useful without hardware).
+    pub demo_mode: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            language: Language::En,
+            autostart: false,
+            start_minimized: true,
+            close_to_tray: true,
+            minimize_to_tray: false,
+            demo_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WowConfig {
     pub enabled: bool,
     pub saved_variables_path: String,
@@ -144,7 +175,7 @@ pub struct WowConfig {
 impl Default for WowConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             saved_variables_path: String::new(),
             pixel_bridge_enabled: true,
         }
@@ -173,14 +204,24 @@ impl DashboardView {
         DashboardView::BigWow,
     ];
 
-    pub fn label_de(self) -> &'static str {
+    pub fn label(self, lang: Language) -> String {
+        let key = match self {
+            DashboardView::Overview => "views.overview",
+            DashboardView::BigClock => "views.big_clock",
+            DashboardView::BigSysmon => "views.big_sysmon",
+            DashboardView::BigBambu => "views.big_bambu",
+            DashboardView::BigMedia => "views.big_media",
+            DashboardView::BigWow => "views.big_wow",
+        };
+        i18n::t(lang, key)
+    }
+
+    /// Returns whether this view is available given optional plugin toggles.
+    pub fn is_available(self, cfg: &AppConfig) -> bool {
         match self {
-            DashboardView::Overview => "Übersicht",
-            DashboardView::BigClock => "Groß: Uhr & Wetter",
-            DashboardView::BigSysmon => "Groß: System",
-            DashboardView::BigBambu => "Groß: Bambu X2D",
-            DashboardView::BigMedia => "Groß: Medien",
-            DashboardView::BigWow => "Groß: WoW",
+            DashboardView::BigBambu => cfg.bambulab.enabled,
+            DashboardView::BigWow => cfg.wow.enabled,
+            _ => true,
         }
     }
 }
@@ -212,6 +253,8 @@ impl Default for DashboardConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub general: GeneralConfig,
     pub device: DeviceConfig,
     pub background: BackgroundConfig,
     pub widgets: WidgetsConfig,
@@ -269,6 +312,9 @@ impl AppConfig {
         self.dashboard.carousel_interval_secs = self.dashboard.carousel_interval_secs.clamp(3, 300);
         if self.dashboard.carousel_views.is_empty() {
             self.dashboard.carousel_views.push(DashboardView::Overview);
+        }
+        if !self.dashboard.active_view.is_available(self) {
+            self.dashboard.active_view = DashboardView::Overview;
         }
     }
 }
