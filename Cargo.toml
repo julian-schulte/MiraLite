@@ -1,0 +1,30 @@
+[package]
+name = "miralite"
+version = "0.1.0"
+edition = "2021"
+description = "MiraLite — Ultra-lightweight cross-platform Rust controller for Mirabox D69/D69SE USB-HID desk displays"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+ab_glyph = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5.0"
+eframe = "0.29"
+egui = "0.29"
+hidapi = "2.6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+jpeg-encoder = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rfd = "0.15"
+rumqttc = "0.25"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.31"
+tiny-skia = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.19"

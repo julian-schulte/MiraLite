@@ -1,0 +1,56 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Nested backup copy (wow_addon lives at ./wow_addon/)
+/mirad69/
+
+# Local config & secrets (never commit credentials or keys)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+mirad69.toml
+miralite.toml
+config.toml
+
+# AI / Agent instructions & local tooling
+AGENTS.md
+CLAUDE.md
+.agents/
+.claude/
+.cursor/
+.gemini/
+.windsurf/
+.aider*
+
+# Craft Anything workspace records
+craft.json
+feed.json
+questions.json
+usage.json
+build-activity.log
+build-activity.old.log
+assets.json
+transcript.json
+extract-transcript.json
+agent-session.jsonl
+inbox/
+checks/
+capture/
+reference/
+attachments/
+investigation.cany/
+pinned/
+
+# IDEs & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
