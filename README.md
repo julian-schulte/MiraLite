@@ -21,9 +21,11 @@
 
 ## Features
 
+- **Interactive Live-Preview Grid Editor** — Smartphone-homescreen-style drag & drop editor directly on the live D69 preview (`12×4` landscape / `4×12` portrait) with edge & corner resize handles, collision detection, `Ctrl+Z` undo, and a context-switching right sidebar (Widget Library with mini-previews ↔ live Widget Settings inspector).
+- **Prebuilt & Custom Pages + Carousel** — 6 editable prebuilt pages (*Overview*, *Clock & Weather*, *System*, *Bambu Lab*, *Media*, *WoW*) plus unlimited custom pages (`+ New Page`, inline rename, reset/delete, and per-page carousel selection).
+- **Image / GIF Widget** — Drop static photos (`PNG`/`JPG`/`WebP`/`BMP`) or animated `GIF`s into any grid cell with *Cover* or *Contain* scaling.
 - **Tech Noir Hardware Design** — High-contrast obsidian OLED aesthetic with 1px hairline grids, bundled open-source fonts (*Space Grotesk* + *JetBrains Mono* for jitter-free tabular numerals), segmented LED/LCD meters, and a live CPU oscilloscope trace.
 - **Direct USB-HID Protocol** (`VID 0x2100`, `PID 0x0027`) — Reverse-engineered `DRA` 4:2:0 JPEG streaming, brightness control, wake/sleep, automatic 90° rotation, and 5 s keepalive heartbeat (see [PROTOCOL.md](PROTOCOL.md)).
-- **6 Adaptive Dashboard Views & Carousel** — *Overview* (auto-adapts between 2-column and 3-column layouts), *Clock & Weather*, *System*, *Bambu Lab*, *Media*, and *WoW* in Landscape (`1280×480`) and Portrait (`480×1280`).
 - **Clean Desktop Controller & Settings Menu** — 2-pane navigation (*Display & Preview*, *Core Widgets*, *Settings*), debounced auto-save, live OS **Autostart** (Windows Registry / macOS LaunchAgent), **Start minimized in tray** (`--minimized`), **Close-to-tray** & **Minimize-to-tray**, plus **Developer Options → Demo Mode** for hardware-free previewing.
 - **Multilingual (`i18next`-compatible JSON)** — Crisp English defaults (`locales/en.json`) and complete German translation (`locales/de.json`) with live switching across the desktop UI, D69 display, and system tray menu.
 - **Custom Backgrounds & Animated GIFs** — PNG, JPG, WebP, BMP, and animated GIFs with cover-fit scaling and adjustable dim overlay.
