@@ -21,6 +21,7 @@
 
 ## Features
 
+- **Display Themes & Public Theme Registry** — Switch the visual style of all D69 widgets per profile from the new **Themes** tab (colors, frame geometry, progress bars, and status indicators) while keeping every layout and widget intact. Ships 5 curated UI/UX themes via [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) (**Tech Noir**, **Nordic Slate**, **Amber Cockpit**, **Swiss Editorial**, **Cobalt Glass**) plus the [`miralite-theme-creator`](https://agytmpl.ryzone.de/skills/miralite-theme-creator) AI skill for authoring custom themes.
 - **Widget Library & Public Plugin Registry** — Browse, search, filter, inspect (icon, short & full description, interactive screenshot gallery), install, and uninstall widgets directly from the public [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) repository with offline caching, HTTPS allowlist verification, and size-bounded downloads.
 - **Profiles (Accounts)** — Save independent settings, installed widgets, and custom dashboards per profile and switch in one click from the bottom-left profile dock. Customize each profile with its own name, **16 geometric vector icons**, background color, and icon color.
 - **Interactive Live-Preview Grid Editor** — Smartphone-homescreen-style drag & drop editor directly on the live D69 preview (`12×4` landscape / `4×12` portrait) with edge & corner resize handles, collision detection, `Ctrl+Z` undo, and a context-switching right sidebar (installed Widget Library with mini-previews ↔ live Widget Settings inspector).
@@ -28,7 +29,7 @@
 - **Image / GIF Widget** — Drop static photos (`PNG`/`JPG`/`WebP`/`BMP`) or animated `GIF`s into any grid cell with *Cover* or *Contain* scaling.
 - **Tech Noir Hardware Design** — High-contrast obsidian OLED aesthetic with 1px hairline grids, bundled open-source fonts (*Space Grotesk* + *JetBrains Mono* for jitter-free tabular numerals), segmented LED/LCD meters, and a live CPU oscilloscope trace.
 - **Direct USB-HID Protocol** (`VID 0x2100`, `PID 0x0027`) — Reverse-engineered `DRA` 4:2:0 JPEG streaming, brightness control, wake/sleep, automatic 90° rotation, and 5 s keepalive heartbeat (see [PROTOCOL.md](PROTOCOL.md)).
-- **Clean Desktop Controller & Settings Menu** — Streamlined left sidebar (*Display & Preview*, *Widget Library*, and bottom-docked *Settings* + *Profile Switcher*), debounced auto-save, live OS **Autostart** (Windows Registry / macOS LaunchAgent), **Start minimized in tray** (`--minimized`), **Close-to-tray** & **Minimize-to-tray**, plus **Developer Options → Demo Mode** for hardware-free previewing.
+- **Clean Desktop Controller & Settings Menu** — Streamlined left sidebar (*Display & Preview*, *Widget Library*, *Themes*, and bottom-docked *Settings* + *Profile Switcher*), debounced auto-save, live OS **Autostart** (Windows Registry / macOS LaunchAgent), **Start minimized in tray** (`--minimized`), **Close-to-tray** & **Minimize-to-tray**, plus **Developer Options → Demo Mode** for hardware-free previewing.
 - **Multilingual (`i18next`-compatible JSON)** — Crisp English defaults (`locales/en.json`) and complete German translation (`locales/de.json`) with live switching across the desktop UI, D69 display, and system tray menu.
 - **Custom Backgrounds & Animated GIFs** — PNG, JPG, WebP, BMP, and animated GIFs with cover-fit scaling and adjustable dim overlay.
 - **Core Widgets** — Local clock & date, free Open-Meteo weather (no API key), CPU/RAM/network + optional NVIDIA GPU (`nvidia-smi`), and Now Playing media (Windows SMTC / macOS Spotify & Music).
@@ -83,6 +84,7 @@ cargo build --release
 - `--probe-modes` — Cycle through 5 protocol modes for debugging firmware variants.
 - `--test-logo <path.jpg>` — Send a raw `480×1280` 4:2:0 JPEG directly to the panel.
 - `--render-preview <dir>` — Render demo PNG previews of all dashboard views (landscape & portrait) into `<dir>`.
+- `--render-theme-previews <dir>` — Render `1280×480` demo PNG previews of all built-in display themes into `<dir>`.
 - `--minimized` — Start hidden in the system tray.
 - `--headless` — Run the display controller without a desktop window.
 
@@ -103,8 +105,8 @@ Automated unit tests (`cargo test`) enforce 100% key and placeholder parity acro
 
 Profiles, per-profile settings/dashboards, and downloaded plugin packages auto-save locally on your machine (never committed to Git):
 
-- **Windows:** `%APPDATA%\miralite\profiles.json`, `profiles\<id>.toml`, `plugins\<id>\`
-- **macOS:** `~/Library/Application Support/miralite/profiles.json`, `profiles/<id>.toml`, `plugins/<id>/`
+- **Windows:** `%APPDATA%\miralite\profiles.json`, `profiles\<id>.toml`, `plugins\<id>\`, `themes\<id>\`
+- **macOS:** `~/Library/Application Support/miralite/profiles.json`, `profiles/<id>.toml`, `plugins/<id>/`, `themes/<id>/`
 
 ---
 
