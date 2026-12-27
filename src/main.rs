@@ -395,12 +395,20 @@ fn render_and_send_loop(
     let mut carousel_index: usize = 0;
     let mut last_carousel_switch = Instant::now();
     let mut last_skip_seen = carousel_skip.load(Ordering::Relaxed);
+    let anim_start = Instant::now();
+    let mut last_hid_push = Instant::now() - Duration::from_secs(10);
 
     loop {
         let mut cfg = cfg_rx.borrow().clone();
         cfg.editor.ensure_pages(cfg.bambulab.enabled);
         let (cw, ch) = cfg.device.orientation.canvas_size();
-        bg.ensure_loaded(cfg.background.image_path.as_deref(), cw, ch);
+        let theme_bg_path = themes::theme_background_path(&cfg.active_theme_id);
+        let effective_bg = cfg
+            .background
+            .image_path
+            .as_deref()
+            .or(theme_bg_path.as_deref());
+        bg.ensure_loaded(effective_bg, cw, ch);
 
         let (page_to_render, indicator) = if cfg.dashboard.carousel_enabled {
             let mut eligible: Vec<usize> = cfg
@@ -475,13 +483,19 @@ fn render_and_send_loop(
             }
         };
 
-        let canvas = renderer.render_page(
+        let anim_phase = anim_start.elapsed().as_secs_f32();
+        let active_theme = themes::resolve_active_style(&cfg);
+        let is_animated_theme =
+            active_theme.animation != themes::ThemeAnimation::None || theme_bg_path.is_some();
+
+        let canvas = renderer.render_page_animated(
             &cfg,
             &snap,
             bg.current_frame(),
             &page_to_render,
             &widget_frames,
             indicator,
+            anim_phase,
         );
         if let Ok(mut guard) = preview.lock() {
             *guard = Some(canvas.clone());
@@ -538,7 +552,9 @@ fn render_and_send_loop(
                 }
             }
 
-            if failed.is_none() && cfg.device.screen_on {
+            let hid_interval = Duration::from_millis(1000 / u64::from(cfg.device.fps.clamp(1, 10)));
+            if failed.is_none() && cfg.device.screen_on && last_hid_push.elapsed() >= hid_interval {
+                last_hid_push = Instant::now();
                 match renderer.encode_for_hardware(&canvas, &cfg) {
                     Ok((jpeg, w, h)) => {
                         if let Err(e) = d.send_jpeg_frame(&jpeg, w, h) {
@@ -573,7 +589,12 @@ fn render_and_send_loop(
             }
         }
 
-        let interval_ms = 1000 / u64::from(cfg.device.fps.clamp(1, 10));
+        let base_interval_ms = 1000 / u64::from(cfg.device.fps.clamp(1, 10));
+        let interval_ms = if is_animated_theme {
+            base_interval_ms.min(100)
+        } else {
+            base_interval_ms
+        };
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }
@@ -943,15 +964,26 @@ fn run_render_theme_previews(cfg: &AppConfig, out_dir: &str) -> Result<()> {
     let overview = &demo_cfg.editor.pages[0];
 
     let reg = themes::default_offline_theme_registry();
+    let ryzone_gif_hint = std::path::Path::new(out_dir).join("ryzone_bg.gif");
+    let mut ryzone_bg = BackgroundSource::default();
+    if ryzone_gif_hint.is_file() {
+        ryzone_bg.ensure_loaded(Some(&ryzone_gif_hint), 1280, 480);
+    }
     for entry in &reg.themes {
+        let bg_ref = if entry.id == "ryzone-original" {
+            ryzone_bg.current_frame()
+        } else {
+            None
+        };
         let img = renderer.render_page_with_theme(
             &demo_cfg,
             &snap,
-            None,
+            bg_ref,
             overview,
             &empty_frames,
             Some((0, 4)),
             &entry.style,
+            1.35,
         );
         let file = std::path::Path::new(out_dir).join(format!("{}.png", entry.id));
         img.save(&file)?;
