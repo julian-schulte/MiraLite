@@ -2323,7 +2323,10 @@ impl MiraApp {
         // Search + Category filter toolbar
         surface_panel(ui, |ui| {
             ui.horizontal(|ui| {
-                let search_w = (ui.available_width() - 36.0).clamp(180.0, 380.0);
+                let avail = ui.available_width();
+                let show_repo = avail >= 520.0;
+                let reserve = if show_repo { 270.0 } else { 36.0 };
+                let search_w = (avail - reserve).clamp(180.0, 360.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.library_search)
                         .desired_width(search_w)
@@ -2337,14 +2340,16 @@ impl MiraApp {
                 {
                     self.library_search.clear();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(i18n::t(lang, "library.repo_label"))
-                            .size(11.0)
-                            .monospace()
-                            .color(TEXT_MUTED),
-                    );
-                });
+                if show_repo {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "library.repo_label"))
+                                .size(11.0)
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                }
             });
 
             ui.add_space(8.0);
@@ -2460,9 +2465,10 @@ impl MiraApp {
 
         // Responsive 2-column grid of plugin cards
         let avail_w = ui.available_width();
-        let cols = if avail_w >= 680.0 { 2 } else { 1 };
+        let cols = if avail_w >= 760.0 { 2 } else { 1 };
         let gap = 12.0;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(260.0);
+        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(280.0);
+        let inner_w = (card_w - 30.0).max(240.0);
 
         let mut open_detail_id: Option<String> = None;
         let mut install_entry: Option<PluginEntry> = None;
@@ -2484,128 +2490,162 @@ impl MiraApp {
                         .rounding(egui::Rounding::same(4.0))
                         .inner_margin(egui::Margin::same(14.0))
                         .show(ui, |ui| {
-                            ui.set_width((card_w - 28.0).max(200.0));
-                            ui.set_min_height(142.0);
+                            // Explicit vertical container (Frame inherits horizontal_top layout!)
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
 
-                            // Top row: Icon + Name/Meta + Status Badge
-                            ui.horizontal(|ui| {
-                                let icon_resp = draw_plugin_icon(ui, icon_tex.as_ref(), 46.0);
-                                if icon_resp.clicked() {
-                                    open_detail_id = Some(entry.id.clone());
-                                }
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
+                                    // 1. Header row: Icon + Title/Author + Status Badge
                                     ui.horizontal(|ui| {
-                                        let name_resp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(entry.display_name(lang))
-                                                        .size(14.5)
-                                                        .strong()
-                                                        .color(TEXT_PRIMARY),
-                                                )
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if name_resp.clicked() {
+                                        let icon_resp = draw_plugin_icon(ui, icon_tex.as_ref(), 46.0);
+                                        if icon_resp.clicked() {
                                             open_detail_id = Some(entry.id.clone());
                                         }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
+                                        ui.add_space(6.0);
+                                        let meta_w = (inner_w - 58.0).max(140.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(meta_w, 46.0),
+                                            egui::Layout::top_down(egui::Align::LEFT),
                                             |ui| {
-                                                let (col, txt) = if !entry.optional {
-                                                    (TEXT_SECONDARY, i18n::t(lang, "library.badge_builtin"))
-                                                } else if installed {
-                                                    (ACCENT, i18n::t(lang, "library.badge_installed"))
-                                                } else {
-                                                    (STATUS_AMBER, i18n::t(lang, "library.badge_available"))
-                                                };
-                                                status_badge(ui, col, &txt);
+                                                ui.set_width(meta_w);
+                                                ui.horizontal(|ui| {
+                                                    let title_w = (meta_w - 112.0).max(90.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(title_w, 22.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_max_width(title_w);
+                                                            let name_resp = ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            entry.display_name(lang),
+                                                                        )
+                                                                        .size(14.5)
+                                                                        .strong()
+                                                                        .color(TEXT_PRIMARY),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(egui::Sense::click()),
+                                                                )
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                );
+                                                            if name_resp.clicked() {
+                                                                open_detail_id =
+                                                                    Some(entry.id.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let (col, txt) = if !entry.optional {
+                                                                (
+                                                                    TEXT_SECONDARY,
+                                                                    i18n::t(
+                                                                        lang,
+                                                                        "library.badge_builtin",
+                                                                    ),
+                                                                )
+                                                            } else if installed {
+                                                                (
+                                                                    ACCENT,
+                                                                    i18n::t(
+                                                                        lang,
+                                                                        "library.badge_installed",
+                                                                    ),
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    STATUS_AMBER,
+                                                                    i18n::t(
+                                                                        lang,
+                                                                        "library.badge_available",
+                                                                    ),
+                                                                )
+                                                            };
+                                                            status_badge(ui, col, &txt);
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(2.0);
+                                                ui.label(
+                                                    egui::RichText::new(i18n::t_args(
+                                                        lang,
+                                                        "library.by_author",
+                                                        &[
+                                                            ("author", &entry.author),
+                                                            ("version", &entry.version),
+                                                        ],
+                                                    ))
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(TEXT_MUTED),
+                                                );
                                             },
                                         );
                                     });
-                                    ui.label(
-                                        egui::RichText::new(i18n::t_args(
-                                            lang,
-                                            "library.by_author",
-                                            &[
-                                                ("author", &entry.author),
-                                                ("version", &entry.version),
-                                            ],
-                                        ))
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(TEXT_MUTED),
-                                    );
-                                });
-                            });
 
-                            ui.add_space(8.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(entry.short_desc(lang))
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                )
-                                .wrap(),
-                            );
+                                    ui.add_space(10.0);
 
-                            ui.add_space(10.0);
-                            hairline_divider(ui);
-                            ui.add_space(8.0);
-
-                            // Bottom row: compact tags + Details + Install/Add button
-                            ui.horizontal(|ui| {
-                                for tag in entry.tags.iter().take(2) {
-                                    egui::Frame::none()
-                                        .fill(BG_ELEVATED)
-                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE))
-                                        .rounding(egui::Rounding::same(2.0))
-                                        .inner_margin(egui::Margin::symmetric(5.0, 2.0))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(tag)
-                                                    .size(10.0)
-                                                    .monospace()
-                                                    .color(TEXT_MUTED),
+                                    // 2. Full-width Short Description text block (consistent row height)
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(inner_w, 38.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.set_width(inner_w);
+                                            ui.set_min_height(38.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(entry.short_desc(lang))
+                                                        .size(12.2)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .wrap(),
                                             );
+                                        },
+                                    );
+
+                                    // 3. Compact tag strip
+                                    if !entry.tags.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                            for tag in entry.tags.iter().take(4) {
+                                                egui::Frame::none()
+                                                    .fill(BG_ELEVATED)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        BORDER_HAIRLINE,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(2.0))
+                                                    .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(tag)
+                                                                .size(10.0)
+                                                                .monospace()
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                    });
+                                            }
                                         });
-                                }
+                                    }
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if entry.optional && !installed {
-                                            let lbl = if installing {
-                                                i18n::t(lang, "library.installing")
-                                            } else {
-                                                i18n::t(lang, "library.install")
-                                            };
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new(lbl)
-                                                    .size(12.0)
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .fill(ACCENT_TINT)
-                                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
-                                            .rounding(egui::Rounding::same(3.0));
-                                            if ui
-                                                .add_enabled(!installing, btn)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                install_entry = Some(entry.clone());
-                                            }
-                                        } else if let Some(kind) = entry.widget_kind() {
-                                            if ui
-                                                .button(i18n::t(lang, "library.use_in_editor"))
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                add_kind = Some(kind);
-                                            }
-                                        }
+                                    ui.add_space(10.0);
+                                    hairline_divider(ui);
+                                    ui.add_space(8.0);
 
+                                    // 4. Footer action row (clean, never collides with tags)
+                                    ui.horizontal(|ui| {
                                         if ui
                                             .button(i18n::t(lang, "library.details"))
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2613,9 +2653,66 @@ impl MiraApp {
                                         {
                                             open_detail_id = Some(entry.id.clone());
                                         }
-                                    },
-                                );
-                            });
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if entry.optional && !installed {
+                                                    let lbl = if installing {
+                                                        i18n::t(lang, "library.installing")
+                                                    } else {
+                                                        i18n::t(lang, "library.install")
+                                                    };
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(lbl)
+                                                            .size(12.0)
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(ACCENT_TINT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        ACCENT_EDGE,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    if ui
+                                                        .add_enabled(!installing, btn)
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        install_entry = Some(entry.clone());
+                                                    }
+                                                } else if let Some(kind) = entry.widget_kind() {
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(i18n::t(
+                                                            lang,
+                                                            "library.use_in_editor",
+                                                        ))
+                                                        .size(12.0)
+                                                        .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(BG_ELEVATED)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        BORDER_ACTIVE,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    if ui
+                                                        .add(btn)
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        add_kind = Some(kind);
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                },
+                            );
                         });
                 }
             });
@@ -2704,15 +2801,17 @@ impl MiraApp {
         let mut do_open_settings = false;
 
         surface_panel(ui, |ui| {
+            // Top identity band: Icon + Title/Badge/Meta
             ui.horizontal(|ui| {
                 let icon_tex = self.library_textures.get(&icon_url);
-                draw_plugin_icon(ui, icon_tex, 64.0);
+                draw_plugin_icon(ui, icon_tex, 60.0);
                 ui.add_space(12.0);
-
-                let right_actions_w = 240.0;
-                let info_w = (ui.available_width() - right_actions_w).max(220.0);
-                ui.allocate_ui(egui::vec2(info_w, 0.0), |ui| {
-                    ui.vertical(|ui| {
+                let title_w = (ui.available_width()).max(200.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(title_w, 60.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(title_w);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(entry.display_name(lang))
@@ -2730,6 +2829,7 @@ impl MiraApp {
                             };
                             status_badge(ui, col, &txt);
                         });
+                        ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(i18n::t_args(
                                 lang,
@@ -2740,104 +2840,61 @@ impl MiraApp {
                             .monospace()
                             .color(TEXT_MUTED),
                         );
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(entry.short_desc(lang))
-                                    .size(12.5)
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .wrap(),
-                        );
-                    });
-                });
+                    },
+                );
+            });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.vertical(|ui| {
-                        if entry.optional {
-                            if !installed {
-                                let lbl = if installing {
-                                    i18n::t(lang, "library.installing")
-                                } else {
-                                    i18n::t(lang, "library.install")
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(lbl)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .min_size(egui::vec2(140.0, 32.0))
-                                .fill(ACCENT_TINT)
-                                .stroke(egui::Stroke::new(1.0_f32, ACCENT))
-                                .rounding(egui::Rounding::same(3.0));
-                                if ui
-                                    .add_enabled(!installing, btn)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    do_install = true;
-                                }
-                            } else {
-                                ui.horizontal(|ui| {
-                                    if let Some(kind) = entry.widget_kind() {
-                                        let add_btn = egui::Button::new(
-                                            egui::RichText::new(i18n::t(
-                                                lang,
-                                                "library.use_in_editor",
-                                            ))
-                                            .size(12.0)
-                                            .color(TEXT_PRIMARY),
-                                        )
-                                        .fill(ACCENT_TINT)
-                                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
-                                        .rounding(egui::Rounding::same(3.0));
-                                        if ui
-                                            .add(add_btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            do_add_to_editor = Some(kind);
-                                        }
-                                    }
-                                    if ui
-                                        .button(i18n::t(lang, "library.configure"))
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        do_open_settings = true;
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if self.library_store.installed_ids.contains(&entry.id)
-                                        && ui
-                                            .button(i18n::t(lang, "library.open_folder"))
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                    {
-                                        do_open_folder = true;
-                                    }
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(i18n::t(lang, "library.uninstall"))
-                                                .color(STATUS_RED),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        do_uninstall = true;
-                                    }
-                                });
-                            }
-                        } else if let Some(kind) = entry.widget_kind() {
+            // Full-width Short Description text block
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(entry.short_desc(lang))
+                        .size(13.0)
+                        .color(TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(12.0);
+            hairline_divider(ui);
+            ui.add_space(10.0);
+
+            // Clean responsive action bar (never cramped in EN or DE)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                if entry.optional {
+                    if !installed {
+                        let lbl = if installing {
+                            i18n::t(lang, "library.installing")
+                        } else {
+                            i18n::t(lang, "library.install")
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(lbl)
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        )
+                        .min_size(egui::vec2(132.0, 30.0))
+                        .fill(ACCENT_TINT)
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT))
+                        .rounding(egui::Rounding::same(3.0));
+                        if ui
+                            .add_enabled(!installing, btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_install = true;
+                        }
+                    } else {
+                        if let Some(kind) = entry.widget_kind() {
                             let add_btn = egui::Button::new(
                                 egui::RichText::new(i18n::t(lang, "library.use_in_editor"))
                                     .size(12.5)
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             )
-                            .min_size(egui::vec2(148.0, 32.0))
+                            .min_size(egui::vec2(124.0, 28.0))
                             .fill(ACCENT_TINT)
                             .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
                             .rounding(egui::Rounding::same(3.0));
@@ -2849,8 +2906,51 @@ impl MiraApp {
                                 do_add_to_editor = Some(kind);
                             }
                         }
-                    });
-                });
+                        if ui
+                            .button(i18n::t(lang, "library.configure"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_open_settings = true;
+                        }
+                        if self.library_store.installed_ids.contains(&entry.id)
+                            && ui
+                                .button(i18n::t(lang, "library.open_folder"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            do_open_folder = true;
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new(i18n::t(lang, "library.uninstall"))
+                                    .color(STATUS_RED),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_uninstall = true;
+                        }
+                    }
+                } else if let Some(kind) = entry.widget_kind() {
+                    let add_btn = egui::Button::new(
+                        egui::RichText::new(i18n::t(lang, "library.use_in_editor"))
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    )
+                    .min_size(egui::vec2(140.0, 30.0))
+                    .fill(ACCENT_TINT)
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+                    .rounding(egui::Rounding::same(3.0));
+                    if ui
+                        .add(add_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        do_add_to_editor = Some(kind);
+                    }
+                }
             });
         });
 
@@ -2885,9 +2985,9 @@ impl MiraApp {
                 });
                 ui.add_space(10.0);
 
-                // Framed active screenshot
-                let max_w = ui.available_width().min(860.0);
-                let frame_h = (max_w * (480.0 / 1280.0)).clamp(160.0, 340.0);
+                // Framed active screenshot (exact aspect-fitted rect, zero scroll expansion)
+                let max_w = (ui.available_width() - 8.0).min(860.0).max(260.0);
+                let frame_h = (max_w * (480.0 / 1280.0)).clamp(150.0, 330.0);
                 let shot_size = egui::vec2(max_w, frame_h);
 
                 egui::Frame::none()
@@ -2896,25 +2996,41 @@ impl MiraApp {
                     .rounding(egui::Rounding::same(3.0))
                     .inner_margin(egui::Margin::same(4.0))
                     .show(ui, |ui| {
+                        let sense = if total_shots > 1 {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        };
+                        let (rect, resp) = ui.allocate_exact_size(shot_size, sense);
+                        if total_shots > 1 {
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                self.selected_screenshot_idx =
+                                    (self.selected_screenshot_idx + 1) % total_shots;
+                            }
+                        }
+                        let p = ui.painter();
                         if let Some(tex) = self.library_textures.get(&active_url) {
                             let tex_sz = tex.size_vec2();
-                            let scale = (shot_size.x / tex_sz.x).min(shot_size.y / tex_sz.y);
+                            let scale = (rect.width() / tex_sz.x).min(rect.height() / tex_sz.y);
                             let draw_sz = tex_sz * scale;
-                            ui.centered_and_justified(|ui| {
-                                ui.add(
-                                    egui::Image::new((tex.id(), draw_sz))
-                                        .rounding(egui::Rounding::same(2.0)),
-                                );
-                            });
+                            let img_rect = egui::Rect::from_center_size(rect.center(), draw_sz);
+                            p.image(
+                                tex.id(),
+                                img_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
                         } else {
-                            let (rect, _) =
-                                ui.allocate_exact_size(shot_size, egui::Sense::hover());
                             let msg = if self.library_store.failed_images.contains(&active_url) {
                                 i18n::t(lang, "library.gallery_error")
                             } else {
                                 i18n::t(lang, "library.gallery_loading")
                             };
-                            ui.painter().text(
+                            p.text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 msg,
@@ -4043,7 +4159,7 @@ fn status_badge(ui: &mut egui::Ui, led_color: egui::Color32, label: &str) {
         .rounding(egui::Rounding::same(3.0))
         .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 0.0, led_color);
