@@ -21,7 +21,7 @@
 
 ## Features
 
-- **Display Themes & Public Theme Registry** — Switch the visual style of all D69 widgets per profile from the new **Themes** tab (colors, frame geometry, progress bars, and status indicators) while keeping every layout and widget intact. Ships 5 curated UI/UX themes via [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) (**Tech Noir**, **Nordic Slate**, **Amber Cockpit**, **Swiss Editorial**, **Cobalt Glass**) plus the [`miralite-theme-creator`](https://agytmpl.ryzone.de/skills/miralite-theme-creator) AI skill for authoring custom themes.
+- **Display Themes & Public Theme Registry** — Switch the visual style of all D69 widgets per profile from the **Themes** tab (colors, frame geometry, progress bars, indicators, typography, and density) while keeping every layout and widget intact. Ships **8 curated UI/UX themes** via [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) (**Tech Noir**, **RYZONE Original**, **Liquid Metal**, **Bold Minimal**, **Nordic Slate**, **Amber Cockpit**, **Swiss Editorial**, **Cobalt Glass**) plus the [`miralite-theme-creator`](https://agytmpl.ryzone.de/skills/miralite-theme-creator) AI skill for authoring custom themes.
 - **Widget Library & Public Plugin Registry** — Browse, search, filter, inspect (icon, short & full description, interactive screenshot gallery), install, and uninstall widgets directly from the public [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) repository with offline caching, HTTPS allowlist verification, and size-bounded downloads.
 - **Profiles (Accounts)** — Save independent settings, installed widgets, and custom dashboards per profile and switch in one click from the bottom-left profile dock. Customize each profile with its own name, **16 geometric vector icons**, background color, and icon color.
 - **Interactive Live-Preview Grid Editor** — Smartphone-homescreen-style drag & drop editor directly on the live D69 preview (`12×4` landscape / `4×12` portrait) with edge & corner resize handles, collision detection, `Ctrl+Z` undo, and a context-switching right sidebar (installed Widget Library with mini-previews ↔ live Widget Settings inspector).
@@ -120,4 +120,4 @@ Profiles, per-profile settings/dashboards, and downloaded plugin packages auto-s
 ## License
 
 - **MiraLite:** MIT License — see `Cargo.toml` for details.
-- **Bundled Fonts:** *Space Grotesk* and *JetBrains Mono* under the SIL Open Font License 1.1 (`assets/fonts/OFL-*.txt`).
+- **Bundled Fonts:** *Space Grotesk*, *JetBrains Mono*, *Teko*, *Inter*, *Audiowide*, and *Archivo Black* under the SIL Open Font License 1.1 (`assets/fonts/OFL-*.txt`).
