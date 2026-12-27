@@ -197,18 +197,8 @@ impl PluginEntry {
         )
     }
 
-    pub fn is_installed(&self, installed_ids: &HashSet<String>, cfg: &AppConfig) -> bool {
-        if !self.optional {
-            return true;
-        }
-        if installed_ids.contains(&self.id) {
-            return true;
-        }
-        match self.widget_kind() {
-            Some(WidgetKind::BambuLab) => cfg.bambulab.enabled,
-            Some(WidgetKind::Wow) => cfg.wow.enabled,
-            _ => false,
-        }
+    pub fn is_installed(&self, cfg: &AppConfig) -> bool {
+        cfg.is_plugin_installed(&self.id)
     }
 }
 
@@ -547,21 +537,27 @@ async fn download_and_install_plugin(
             wrote_manifest = true;
         }
         let url = entry.resolve_asset_url(raw_base, &f.source);
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("Failed to download {}", f.source))?;
-        if !resp.status().is_success() {
-            bail!("HTTP {} downloading {}", resp.status(), f.source);
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let bytes = resp.bytes().await?;
+                let dst = install_dir.join(&rel_target);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dst, &bytes)
+                    .with_context(|| format!("Failed to write {}", dst.display()))?;
+            }
+            Ok(resp) => {
+                if entry.optional {
+                    bail!("HTTP {} downloading {}", resp.status(), f.source);
+                }
+            }
+            Err(err) => {
+                if entry.optional {
+                    return Err(err).with_context(|| format!("Failed to download {}", f.source));
+                }
+            }
         }
-        let bytes = resp.bytes().await?;
-        let dst = install_dir.join(&rel_target);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&dst, &bytes)
-            .with_context(|| format!("Failed to write {}", dst.display()))?;
     }
 
     if !wrote_manifest {

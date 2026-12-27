@@ -9,6 +9,9 @@ use crate::plugins::registry::{
 };
 use crate::plugins::weather::WeatherState;
 use crate::plugins::wow::{format_gold, WowState};
+use crate::profiles::{
+    draw_profile_avatar, ProfileIcon, ProfileMeta, ProfileStore, BG_SWATCHES, ICON_SWATCHES,
+};
 use eframe::egui;
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -95,8 +98,17 @@ enum NavIcon {
     Display,
     Library,
     Settings,
-    TrayHide,
-    Power,
+}
+
+#[derive(Debug, Clone)]
+struct ProfileEditorDraft {
+    editing_id: Option<String>,
+    name: String,
+    icon: ProfileIcon,
+    bg_color: [u8; 3],
+    icon_color: [u8; 3],
+    clone_current: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +200,9 @@ pub fn configure_theme(ctx: &egui::Context) {
 
 pub struct MiraApp {
     active_tab: NavTab,
+    profile_store: ProfileStore,
+    profile_switcher_open: bool,
+    profile_editor: Option<ProfileEditorDraft>,
     config: AppConfig,
     config_tx: watch::Sender<AppConfig>,
     preview: Arc<Mutex<Option<RgbaImage>>>,
@@ -222,6 +237,7 @@ pub struct MiraApp {
 impl MiraApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        profile_store: ProfileStore,
         config: AppConfig,
         config_tx: watch::Sender<AppConfig>,
         preview: Arc<Mutex<Option<RgbaImage>>>,
@@ -237,6 +253,9 @@ impl MiraApp {
     ) -> Self {
         Self {
             active_tab: NavTab::Display,
+            profile_store,
+            profile_switcher_open: false,
+            profile_editor: None,
             config,
             config_tx,
             preview,
@@ -283,10 +302,47 @@ impl MiraApp {
 
     fn save_now(&mut self) {
         self.dirty_since = None;
-        match self.config.save() {
+        match self.profile_store.save_active_config(&self.config) {
             Ok(()) => self.last_save_ok = Some(Ok(())),
             Err(e) => self.last_save_ok = Some(Err(e.to_string())),
         }
+    }
+
+    fn switch_profile(&mut self, target_id: &str) {
+        match self.profile_store.switch_to(target_id, &self.config) {
+            Ok(mut loaded) => {
+                loaded.sanitize();
+                self.config = loaded;
+                self.dirty_since = None;
+                self.last_save_ok = Some(Ok(()));
+                self.selected_widget_id = None;
+                self.drag_state = None;
+                self.undo_stack.clear();
+                if let Some(t) = &self.tray {
+                    t.set_language(self.config.general.language);
+                }
+                let _ = self.config_tx.send(self.config.clone());
+            }
+            Err(e) => {
+                self.last_save_ok = Some(Err(e.to_string()));
+            }
+        }
+    }
+
+    fn uninstall_library_widget(&mut self, entry: &PluginEntry) {
+        let lang = self.lang();
+        let name = entry.display_name(lang).to_string();
+        if let Err(err) = self.library_store.uninstall_plugin(&entry.id) {
+            self.library_store.status_notice = Some((err.to_string(), false));
+            return;
+        }
+        self.config
+            .mark_plugin_uninstalled(&entry.id, entry.widget_kind());
+        self.push_config(true);
+        self.library_store.status_notice = Some((
+            i18n::t_args(lang, "library.uninstalled_notice", &[("name", &name)]),
+            true,
+        ));
     }
 
     fn apply_autostart(&mut self) {
@@ -490,19 +546,8 @@ impl eframe::App for MiraApp {
         let newly_installed = self.library_store.poll_events();
         if !newly_installed.is_empty() {
             let lang_now = self.lang();
-            let mut cfg_dirty = false;
             for (plugin_id, widget_kind) in newly_installed {
-                match widget_kind {
-                    Some(WidgetKind::BambuLab) => {
-                        self.config.bambulab.enabled = true;
-                        cfg_dirty = true;
-                    }
-                    Some(WidgetKind::Wow) => {
-                        self.config.wow.enabled = true;
-                        cfg_dirty = true;
-                    }
-                    _ => {}
-                }
+                self.config.mark_plugin_installed(&plugin_id, widget_kind);
                 let display_name = self
                     .library_store
                     .registry
@@ -515,9 +560,7 @@ impl eframe::App for MiraApp {
                     true,
                 ));
             }
-            if cfg_dirty {
-                self.push_config(true);
-            }
+            self.push_config(true);
         }
 
         // Lazily upload newly decoded remote plugin icons & gallery screenshots to GPU textures
@@ -543,14 +586,16 @@ impl eframe::App for MiraApp {
             }
         }
 
-        // Escape inside Widget Library detail view returns to the browse grid
-        if self.active_tab == NavTab::Library
-            && self.selected_library_plugin.is_some()
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.selected_library_plugin = None;
-            self.selected_screenshot_idx = 0;
+        // Escape closes profile overlays or returns from Widget Library detail view
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.profile_editor.is_some() {
+                self.profile_editor = None;
+            } else if self.profile_switcher_open {
+                self.profile_switcher_open = false;
+            } else if self.active_tab == NavTab::Library && self.selected_library_plugin.is_some() {
+                self.selected_library_plugin = None;
+                self.selected_screenshot_idx = 0;
+            }
         }
 
         // Editor keyboard shortcuts when not typing in a text field
@@ -709,7 +754,7 @@ impl eframe::App for MiraApp {
                 });
             });
 
-        // 2. Left Navigation Sidebar
+        // 2. Left Navigation Sidebar (clean top nav + bottom Settings & Profile dock)
         egui::SidePanel::left("nav_rail")
             .exact_width(196.0)
             .resizable(false)
@@ -734,54 +779,28 @@ impl eframe::App for MiraApp {
                     NavIcon::Library,
                     &i18n::t(lang, "nav.widgets"),
                 );
-                nav_item(
-                    ui,
-                    &mut self.active_tab,
-                    NavTab::Settings,
-                    NavIcon::Settings,
-                    &i18n::t(lang, "nav.settings"),
-                );
-
-                ui.add_space(18.0);
-                hairline_divider(ui);
-                ui.add_space(12.0);
-
-                sidebar_plugin_row(
-                    ui,
-                    lang,
-                    &i18n::t(lang, "nav.plugin_bambu"),
-                    self.config.bambulab.enabled,
-                    bambu_state.connected,
-                    &mut self.active_tab,
-                );
-                sidebar_plugin_row(
-                    ui,
-                    lang,
-                    &i18n::t(lang, "nav.plugin_wow"),
-                    self.config.wow.enabled,
-                    wow_state.source != crate::plugins::wow::WowDataSource::None,
-                    &mut self.active_tab,
-                );
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(2.0);
-                    if sidebar_action_button(
+                    let active_profile = self.profile_store.active_profile().clone();
+                    if sidebar_profile_button(
                         ui,
-                        NavIcon::Power,
-                        &i18n::t(lang, "nav.quit"),
-                        false,
+                        &active_profile,
+                        self.profile_switcher_open,
+                        &i18n::t(lang, "profiles.label"),
                     ) {
-                        self.allow_exit.store(true, Ordering::SeqCst);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.profile_switcher_open = !self.profile_switcher_open;
                     }
-                    if sidebar_action_button(
+                    ui.add_space(6.0);
+                    nav_item(
                         ui,
-                        NavIcon::TrayHide,
-                        &i18n::t(lang, "nav.hide_to_tray"),
-                        true,
-                    ) {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    }
+                        &mut self.active_tab,
+                        NavTab::Settings,
+                        NavIcon::Settings,
+                        &i18n::t(lang, "nav.settings"),
+                    );
+                    ui.add_space(8.0);
+                    hairline_divider(ui);
                 });
             });
 
@@ -831,6 +850,9 @@ impl eframe::App for MiraApp {
 
         // 5. Floating Drag Ghost while dragging a widget from the right sidebar
         self.handle_library_drag_overlay(ctx);
+
+        // 6. Profile Switcher & Profile Editor overlays
+        self.render_profile_windows(ctx);
     }
 }
 
@@ -961,7 +983,34 @@ impl MiraApp {
         );
         ui.add_space(10.0);
 
-        for kind in WidgetKind::ALL {
+        let installed_kinds: Vec<WidgetKind> = WidgetKind::ALL
+            .into_iter()
+            .filter(|k| self.config.is_widget_kind_installed(*k))
+            .collect();
+
+        if installed_kinds.is_empty() {
+            surface_panel(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(lang, "library.editor_empty_installed"))
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                if ui
+                    .button(i18n::t(lang, "library.open_library"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.active_tab = NavTab::Library;
+                }
+            });
+            return;
+        }
+
+        for kind in installed_kinds {
             let (dw, dh) = kind.default_size(ori);
             let card_w = ui.available_width();
             let card_h = 94.0;
@@ -2424,8 +2473,7 @@ impl MiraApp {
             .plugins
             .into_iter()
             .filter(|entry| {
-                let installed =
-                    entry.is_installed(&self.library_store.installed_ids, &self.config);
+                let installed = entry.is_installed(&self.config);
                 self.library_filter.matches(entry, installed)
                     && entry.matches_query(&self.library_search, lang)
             })
@@ -2465,21 +2513,21 @@ impl MiraApp {
 
         // Responsive 2-column grid of plugin cards
         let avail_w = ui.available_width();
-        let cols = if avail_w >= 760.0 { 2 } else { 1 };
+        let cols = if avail_w >= 790.0 { 2 } else { 1 };
         let gap = 12.0;
         let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(280.0);
         let inner_w = (card_w - 30.0).max(240.0);
 
         let mut open_detail_id: Option<String> = None;
         let mut install_entry: Option<PluginEntry> = None;
+        let mut uninstall_entry: Option<PluginEntry> = None;
         let mut add_kind: Option<WidgetKind> = None;
 
         for row in filtered.chunks(cols) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for entry in row {
-                    let installed =
-                        entry.is_installed(&self.library_store.installed_ids, &self.config);
+                    let installed = entry.is_installed(&self.config);
                     let installing = self.library_store.installing_ids.contains(&entry.id);
                     let icon_url = entry.resolve_asset_url(&raw_base, &entry.icon);
                     let icon_tex = self.library_textures.get(&icon_url).cloned();
@@ -2547,15 +2595,7 @@ impl MiraApp {
                                                             egui::Align::Center,
                                                         ),
                                                         |ui| {
-                                                            let (col, txt) = if !entry.optional {
-                                                                (
-                                                                    TEXT_SECONDARY,
-                                                                    i18n::t(
-                                                                        lang,
-                                                                        "library.badge_builtin",
-                                                                    ),
-                                                                )
-                                                            } else if installed {
+                                                            let (col, txt) = if installed {
                                                                 (
                                                                     ACCENT,
                                                                     i18n::t(
@@ -2657,7 +2697,7 @@ impl MiraApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if entry.optional && !installed {
+                                                if !installed {
                                                     let lbl = if installing {
                                                         i18n::t(lang, "library.installing")
                                                     } else {
@@ -2683,29 +2723,47 @@ impl MiraApp {
                                                     {
                                                         install_entry = Some(entry.clone());
                                                     }
-                                                } else if let Some(kind) = entry.widget_kind() {
-                                                    let btn = egui::Button::new(
-                                                        egui::RichText::new(i18n::t(
-                                                            lang,
-                                                            "library.use_in_editor",
+                                                } else {
+                                                    if let Some(kind) = entry.widget_kind() {
+                                                        let btn = egui::Button::new(
+                                                            egui::RichText::new(i18n::t(
+                                                                lang,
+                                                                "library.use_in_editor",
+                                                            ))
+                                                            .size(12.0)
+                                                            .color(TEXT_PRIMARY),
+                                                        )
+                                                        .fill(BG_ELEVATED)
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            BORDER_ACTIVE,
                                                         ))
-                                                        .size(12.0)
-                                                        .color(TEXT_PRIMARY),
-                                                    )
-                                                    .fill(BG_ELEVATED)
-                                                    .stroke(egui::Stroke::new(
-                                                        1.0_f32,
-                                                        BORDER_ACTIVE,
-                                                    ))
-                                                    .rounding(egui::Rounding::same(3.0));
+                                                        .rounding(egui::Rounding::same(3.0));
+                                                        if ui
+                                                            .add(btn)
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            add_kind = Some(kind);
+                                                        }
+                                                    }
                                                     if ui
-                                                        .add(btn)
+                                                        .button(
+                                                            egui::RichText::new(i18n::t(
+                                                                lang,
+                                                                "library.uninstall",
+                                                            ))
+                                                            .size(11.5)
+                                                            .color(STATUS_RED),
+                                                        )
                                                         .on_hover_cursor(
                                                             egui::CursorIcon::PointingHand,
                                                         )
                                                         .clicked()
                                                     {
-                                                        add_kind = Some(kind);
+                                                        uninstall_entry = Some(entry.clone());
                                                     }
                                                 }
                                             },
@@ -2725,6 +2783,9 @@ impl MiraApp {
         }
         if let Some(entry) = install_entry {
             self.library_store.install_plugin(entry, raw_base);
+        }
+        if let Some(entry) = uninstall_entry {
+            self.uninstall_library_widget(&entry);
         }
         if let Some(kind) = add_kind {
             self.active_tab = NavTab::Display;
@@ -2754,7 +2815,7 @@ impl MiraApp {
         };
 
         let raw_base = registry.raw_base_url.clone();
-        let installed = entry.is_installed(&self.library_store.installed_ids, &self.config);
+        let installed = entry.is_installed(&self.config);
         let installing = self.library_store.installing_ids.contains(&entry.id);
 
         // Request icon + all gallery screenshots asynchronously
@@ -2820,9 +2881,7 @@ impl MiraApp {
                                     .color(TEXT_PRIMARY),
                             );
                             ui.add_space(8.0);
-                            let (col, txt) = if !entry.optional {
-                                (TEXT_SECONDARY, i18n::t(lang, "library.badge_builtin"))
-                            } else if installed {
+                            let (col, txt) = if installed {
                                 (ACCENT, i18n::t(lang, "library.badge_installed"))
                             } else {
                                 (STATUS_AMBER, i18n::t(lang, "library.badge_available"))
@@ -2859,96 +2918,77 @@ impl MiraApp {
             hairline_divider(ui);
             ui.add_space(10.0);
 
-            // Clean responsive action bar (never cramped in EN or DE)
+            // Clean responsive action bar (install/uninstall available for every widget)
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                if entry.optional {
-                    if !installed {
-                        let lbl = if installing {
-                            i18n::t(lang, "library.installing")
-                        } else {
-                            i18n::t(lang, "library.install")
-                        };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(lbl)
-                                .size(13.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        )
-                        .min_size(egui::vec2(132.0, 30.0))
-                        .fill(ACCENT_TINT)
-                        .stroke(egui::Stroke::new(1.0_f32, ACCENT))
-                        .rounding(egui::Rounding::same(3.0));
-                        if ui
-                            .add_enabled(!installing, btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            do_install = true;
-                        }
+                if !installed {
+                    let lbl = if installing {
+                        i18n::t(lang, "library.installing")
                     } else {
-                        if let Some(kind) = entry.widget_kind() {
-                            let add_btn = egui::Button::new(
-                                egui::RichText::new(i18n::t(lang, "library.use_in_editor"))
-                                    .size(12.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .min_size(egui::vec2(124.0, 28.0))
-                            .fill(ACCENT_TINT)
-                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
-                            .rounding(egui::Rounding::same(3.0));
-                            if ui
-                                .add(add_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                do_add_to_editor = Some(kind);
-                            }
-                        }
-                        if ui
-                            .button(i18n::t(lang, "library.configure"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            do_open_settings = true;
-                        }
-                        if self.library_store.installed_ids.contains(&entry.id)
-                            && ui
-                                .button(i18n::t(lang, "library.open_folder"))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                        {
-                            do_open_folder = true;
-                        }
-                        if ui
-                            .button(
-                                egui::RichText::new(i18n::t(lang, "library.uninstall"))
-                                    .color(STATUS_RED),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            do_uninstall = true;
-                        }
-                    }
-                } else if let Some(kind) = entry.widget_kind() {
-                    let add_btn = egui::Button::new(
-                        egui::RichText::new(i18n::t(lang, "library.use_in_editor"))
-                            .size(12.5)
+                        i18n::t(lang, "library.install")
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(lbl)
+                            .size(13.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     )
-                    .min_size(egui::vec2(140.0, 30.0))
+                    .min_size(egui::vec2(132.0, 30.0))
                     .fill(ACCENT_TINT)
-                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT))
                     .rounding(egui::Rounding::same(3.0));
                     if ui
-                        .add(add_btn)
+                        .add_enabled(!installing, btn)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        do_add_to_editor = Some(kind);
+                        do_install = true;
+                    }
+                } else {
+                    if let Some(kind) = entry.widget_kind() {
+                        let add_btn = egui::Button::new(
+                            egui::RichText::new(i18n::t(lang, "library.use_in_editor"))
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        )
+                        .min_size(egui::vec2(124.0, 28.0))
+                        .fill(ACCENT_TINT)
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+                        .rounding(egui::Rounding::same(3.0));
+                        if ui
+                            .add(add_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_add_to_editor = Some(kind);
+                        }
+                    }
+                    if entry.optional
+                        && ui
+                            .button(i18n::t(lang, "library.configure"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        do_open_settings = true;
+                    }
+                    if self.library_store.installed_ids.contains(&entry.id)
+                        && ui
+                            .button(i18n::t(lang, "library.open_folder"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        do_open_folder = true;
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new(i18n::t(lang, "library.uninstall"))
+                                .color(STATUS_RED),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        do_uninstall = true;
                     }
                 }
             });
@@ -3307,29 +3347,7 @@ impl MiraApp {
             self.library_store.install_plugin(entry.clone(), raw_base);
         }
         if do_uninstall {
-            let name = entry.display_name(lang).to_string();
-            match self.library_store.uninstall_plugin(&entry.id) {
-                Ok(()) => {
-                    match entry.widget_kind() {
-                        Some(WidgetKind::BambuLab) => {
-                            self.config.bambulab.enabled = false;
-                            self.push_config(true);
-                        }
-                        Some(WidgetKind::Wow) => {
-                            self.config.wow.enabled = false;
-                            self.push_config(true);
-                        }
-                        _ => {}
-                    }
-                    self.library_store.status_notice = Some((
-                        i18n::t_args(lang, "library.uninstalled_notice", &[("name", &name)]),
-                        true,
-                    ));
-                }
-                Err(err) => {
-                    self.library_store.status_notice = Some((err.to_string(), false));
-                }
-            }
+            self.uninstall_library_widget(&entry);
         }
         if do_open_folder {
             if let Ok(dir) = plugin_install_dir(&entry.id) {
@@ -3509,6 +3527,13 @@ impl MiraApp {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if toggle_switch(ui, &mut self.config.bambulab.enabled).changed() {
+                        if self.config.bambulab.enabled {
+                            self.config
+                                .mark_plugin_installed("bambu-lab", Some(WidgetKind::BambuLab));
+                        } else {
+                            self.config
+                                .mark_plugin_uninstalled("bambu-lab", Some(WidgetKind::BambuLab));
+                        }
                         changed = true;
                         immediate = true;
                     }
@@ -3654,6 +3679,13 @@ impl MiraApp {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if toggle_switch(ui, &mut self.config.wow.enabled).changed() {
+                        if self.config.wow.enabled {
+                            self.config
+                                .mark_plugin_installed("wow-forever", Some(WidgetKind::Wow));
+                        } else {
+                            self.config
+                                .mark_plugin_uninstalled("wow-forever", Some(WidgetKind::Wow));
+                        }
                         changed = true;
                         immediate = true;
                     }
@@ -3755,10 +3787,12 @@ impl MiraApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        egui::RichText::new(AppConfig::config_path().display().to_string())
-                            .size(11.0)
-                            .monospace()
-                            .color(TEXT_MUTED),
+                        egui::RichText::new(
+                            self.profile_store.active_config_path().display().to_string(),
+                        )
+                        .size(11.0)
+                        .monospace()
+                        .color(TEXT_MUTED),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3792,6 +3826,496 @@ impl MiraApp {
         }
         if changed {
             self.push_config(immediate);
+        }
+    }
+
+    fn render_profile_windows(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+
+        // 1. Account-style Profile Switcher Window
+        if self.profile_switcher_open && self.profile_editor.is_none() {
+            let mut open = self.profile_switcher_open;
+            let mut switch_target: Option<String> = None;
+            let mut start_edit: Option<ProfileMeta> = None;
+            let mut start_create = false;
+
+            egui::Window::new(i18n::t(lang, "profiles.switcher_title"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(204.0, -14.0))
+                .min_width(356.0)
+                .max_width(356.0)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(BG_CHROME)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_ACTIVE))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(14.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t(lang, "profiles.switcher_subtitle"))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+
+                    let active_id = self.profile_store.active_id.clone();
+                    let profiles = self.profile_store.profiles.clone();
+
+                    for p in &profiles {
+                        let is_active = p.id == active_id;
+                        egui::Frame::none()
+                            .fill(if is_active { ACCENT_TINT } else { BG_SURFACE })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if is_active { ACCENT_EDGE } else { BORDER_HAIRLINE },
+                            ))
+                            .rounding(egui::Rounding::same(3.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (av_rect, av_resp) = ui.allocate_exact_size(
+                                        egui::vec2(32.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    draw_profile_avatar(
+                                        ui.painter(),
+                                        av_rect,
+                                        p.bg_color32(),
+                                        p.icon,
+                                        p.icon_color32(),
+                                        if is_active { ACCENT } else { BORDER_ACTIVE },
+                                    );
+                                    if av_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        switch_target = Some(p.id.clone());
+                                    }
+
+                                    ui.add_space(4.0);
+                                    let name_resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&p.name)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if name_resp.clicked() {
+                                        switch_target = Some(p.id.clone());
+                                    }
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(i18n::t(lang, "profiles.edit"))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                start_edit = Some(p.clone());
+                                            }
+                                            if is_active {
+                                                status_badge(
+                                                    ui,
+                                                    ACCENT,
+                                                    &i18n::t(lang, "profiles.active_badge"),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+
+                    ui.add_space(4.0);
+                    hairline_divider(ui);
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        let new_btn = egui::Button::new(
+                            egui::RichText::new(i18n::t(lang, "profiles.new_profile"))
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        )
+                        .fill(ACCENT_TINT)
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+                        .rounding(egui::Rounding::same(3.0));
+                        if ui
+                            .add(new_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            start_create = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(i18n::t(lang, "profiles.close"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                switch_target = Some(active_id.clone());
+                            }
+                        });
+                    });
+                });
+
+            self.profile_switcher_open = open;
+            if let Some(target) = switch_target {
+                if target != self.profile_store.active_id {
+                    self.switch_profile(&target);
+                }
+                self.profile_switcher_open = false;
+            }
+            if let Some(meta) = start_edit {
+                self.profile_editor = Some(ProfileEditorDraft {
+                    editing_id: Some(meta.id),
+                    name: meta.name,
+                    icon: meta.icon,
+                    bg_color: meta.bg_color,
+                    icon_color: meta.icon_color,
+                    clone_current: false,
+                    error: None,
+                });
+            } else if start_create {
+                let idx = self.profile_store.profiles.len() % BG_SWATCHES.len();
+                self.profile_editor = Some(ProfileEditorDraft {
+                    editing_id: None,
+                    name: String::new(),
+                    icon: ProfileIcon::ALL[self.profile_store.profiles.len() % ProfileIcon::ALL.len()],
+                    bg_color: BG_SWATCHES[idx],
+                    icon_color: ICON_SWATCHES[idx],
+                    clone_current: true,
+                    error: None,
+                });
+            }
+        }
+
+        // 2. Create / Edit Profile Modal (Name + 16 Icons + Background & Icon Colors)
+        if let Some(mut draft) = self.profile_editor.clone() {
+            let is_edit = draft.editing_id.is_some();
+            let title = if is_edit {
+                i18n::t(lang, "profiles.edit_title")
+            } else {
+                i18n::t(lang, "profiles.create_title")
+            };
+            let mut keep_open = true;
+            let mut save_clicked = false;
+            let mut cancel_clicked = false;
+            let mut delete_clicked = false;
+            let can_delete = is_edit && self.profile_store.profiles.len() > 1;
+
+            egui::Window::new(title)
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .min_width(430.0)
+                .max_width(430.0)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(BG_CHROME)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_ACTIVE))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(16.0)),
+                )
+                .show(ctx, |ui| {
+                    // Live avatar preview + Name input
+                    ui.horizontal(|ui| {
+                        let (av_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+                        let bg = egui::Color32::from_rgb(
+                            draft.bg_color[0],
+                            draft.bg_color[1],
+                            draft.bg_color[2],
+                        );
+                        let fg = egui::Color32::from_rgb(
+                            draft.icon_color[0],
+                            draft.icon_color[1],
+                            draft.icon_color[2],
+                        );
+                        draw_profile_avatar(ui.painter(), av_rect, bg, draft.icon, fg, BORDER_ACTIVE);
+
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(i18n::t(lang, "profiles.name_label"))
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.name)
+                                    .desired_width(310.0)
+                                    .hint_text(i18n::t(lang, "profiles.name_hint")),
+                            );
+                        });
+                    });
+
+                    if !is_edit {
+                        ui.add_space(10.0);
+                        setting_toggle_row(
+                            ui,
+                            &i18n::t(lang, "profiles.clone_current"),
+                            &i18n::t(lang, "profiles.clone_current_desc"),
+                            &mut draft.clone_current,
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    hairline_divider(ui);
+                    ui.add_space(10.0);
+
+                    // 16 Unique Icons Grid (8x2)
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "profiles.icon_label"))
+                            .size(12.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    let cur_bg = egui::Color32::from_rgb(
+                        draft.bg_color[0],
+                        draft.bg_color[1],
+                        draft.bg_color[2],
+                    );
+                    let cur_fg = egui::Color32::from_rgb(
+                        draft.icon_color[0],
+                        draft.icon_color[1],
+                        draft.icon_color[2],
+                    );
+                    for row in ProfileIcon::ALL.chunks(8) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            for &icon in row {
+                                let selected = draft.icon == icon;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(42.0, 42.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    draft.icon = icon;
+                                }
+                                draw_profile_avatar(
+                                    ui.painter(),
+                                    rect,
+                                    if selected { cur_bg } else { BG_SURFACE },
+                                    icon,
+                                    if selected { cur_fg } else { TEXT_SECONDARY },
+                                    if selected {
+                                        ACCENT
+                                    } else if resp.hovered() {
+                                        BORDER_ACTIVE
+                                    } else {
+                                        BORDER_HAIRLINE
+                                    },
+                                );
+                            }
+                        });
+                    }
+
+                    ui.add_space(12.0);
+
+                    // Background Color Swatches + Custom Color Picker
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "profiles.bg_color_label"))
+                            .size(12.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        for swatch in BG_SWATCHES {
+                            let selected = draft.bg_color == swatch;
+                            let (r, resp) =
+                                ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                draft.bg_color = swatch;
+                            }
+                            ui.painter().rect(
+                                r,
+                                egui::Rounding::same(3.0),
+                                egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]),
+                                egui::Stroke::new(
+                                    if selected { 2.0_f32 } else { 1.0_f32 },
+                                    if selected { ACCENT } else { BORDER_ACTIVE },
+                                ),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.color_edit_button_srgb(&mut draft.bg_color);
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Icon Color Swatches + Custom Color Picker
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "profiles.icon_color_label"))
+                            .size(12.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        for swatch in ICON_SWATCHES {
+                            let selected = draft.icon_color == swatch;
+                            let (r, resp) =
+                                ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                draft.icon_color = swatch;
+                            }
+                            ui.painter().rect(
+                                r,
+                                egui::Rounding::same(3.0),
+                                egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]),
+                                egui::Stroke::new(
+                                    if selected { 2.0_f32 } else { 1.0_f32 },
+                                    if selected { ACCENT } else { BORDER_ACTIVE },
+                                ),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.color_edit_button_srgb(&mut draft.icon_color);
+                    });
+
+                    if let Some(err) = &draft.error {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(err)
+                                .size(11.5)
+                                .color(STATUS_RED),
+                        );
+                    }
+
+                    ui.add_space(14.0);
+                    hairline_divider(ui);
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        if can_delete
+                            && ui
+                                .button(
+                                    egui::RichText::new(i18n::t(lang, "profiles.delete"))
+                                        .color(STATUS_RED),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            delete_clicked = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let save_btn = egui::Button::new(
+                                egui::RichText::new(i18n::t(lang, "profiles.save"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(ACCENT_TINT)
+                            .stroke(egui::Stroke::new(1.0_f32, ACCENT))
+                            .rounding(egui::Rounding::same(3.0));
+                            if ui
+                                .add(save_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                save_clicked = true;
+                            }
+                            if ui
+                                .button(i18n::t(lang, "profiles.cancel"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                cancel_clicked = true;
+                            }
+                        });
+                    });
+                });
+
+            if !keep_open || cancel_clicked {
+                self.profile_editor = None;
+            } else if delete_clicked {
+                if let Some(id) = draft.editing_id.as_deref() {
+                    match self.profile_store.delete_profile(id) {
+                        Ok(Some(mut next_cfg)) => {
+                            next_cfg.sanitize();
+                            self.config = next_cfg;
+                            self.selected_widget_id = None;
+                            self.undo_stack.clear();
+                            if let Some(t) = &self.tray {
+                                t.set_language(self.config.general.language);
+                            }
+                            let _ = self.config_tx.send(self.config.clone());
+                            self.profile_editor = None;
+                        }
+                        Ok(None) => {
+                            self.profile_editor = None;
+                        }
+                        Err(err) => {
+                            draft.error = Some(err.to_string());
+                            self.profile_editor = Some(draft);
+                        }
+                    }
+                }
+            } else if save_clicked {
+                if draft.name.trim().is_empty() {
+                    draft.error = Some(i18n::t(lang, "profiles.name_required"));
+                    self.profile_editor = Some(draft);
+                } else if let Some(id) = draft.editing_id.as_deref() {
+                    match self.profile_store.update_profile(
+                        id,
+                        draft.name.clone(),
+                        draft.icon,
+                        draft.bg_color,
+                        draft.icon_color,
+                    ) {
+                        Ok(()) => self.profile_editor = None,
+                        Err(err) => {
+                            draft.error = Some(err.to_string());
+                            self.profile_editor = Some(draft);
+                        }
+                    }
+                } else {
+                    let seed = if draft.clone_current {
+                        self.config.clone()
+                    } else {
+                        let mut fresh = AppConfig::default();
+                        fresh.general.language = self.config.general.language;
+                        fresh
+                    };
+                    match self.profile_store.create_profile(
+                        draft.name.clone(),
+                        draft.icon,
+                        draft.bg_color,
+                        draft.icon_color,
+                        &seed,
+                    ) {
+                        Ok(created) => {
+                            self.profile_editor = None;
+                            self.profile_switcher_open = false;
+                            self.switch_profile(&created.id);
+                        }
+                        Err(err) => {
+                            draft.error = Some(err.to_string());
+                            self.profile_editor = Some(draft);
+                        }
+                    }
+                }
+            } else {
+                self.profile_editor = Some(draft);
+            }
         }
     }
 }
@@ -4204,17 +4728,6 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                 );
             }
         }
-        NavIcon::TrayHide => {
-            painter.line_segment([egui::pos2(c.x - 5.0, c.y + 4.0), egui::pos2(c.x + 5.0, c.y + 4.0)], s);
-            painter.line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 1.5)], s);
-            painter.line_segment([egui::pos2(c.x - 3.0, c.y - 1.5), egui::pos2(c.x, c.y + 1.5)], s);
-            painter.line_segment([egui::pos2(c.x + 3.0, c.y - 1.5), egui::pos2(c.x, c.y + 1.5)], s);
-        }
-        NavIcon::Power => {
-            let r = egui::Rect::from_center_size(c + egui::vec2(0.0, 1.0), egui::vec2(9.0, 9.0));
-            painter.rect_stroke(r, 2.0, s);
-            painter.line_segment([egui::pos2(c.x, c.y - 5.5), egui::pos2(c.x, c.y)], s);
-        }
     }
 }
 
@@ -4272,107 +4785,86 @@ fn nav_item(
     );
 }
 
-fn sidebar_action_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, emphasis: bool) -> bool {
-    let desired = egui::vec2(ui.available_width(), 32.0);
+fn sidebar_profile_button(
+    ui: &mut egui::Ui,
+    profile: &ProfileMeta,
+    open: bool,
+    sub_label: &str,
+) -> bool {
+    let desired = egui::vec2(ui.available_width(), 44.0);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-    let bg = if response.hovered() {
+    let bg = if open {
+        ACCENT_TINT
+    } else if response.hovered() {
         BG_ELEVATED
-    } else if emphasis {
-        BG_SURFACE
     } else {
-        egui::Color32::TRANSPARENT
+        BG_SURFACE
     };
-    let border = if response.hovered() {
+    let border = if open {
+        ACCENT_EDGE
+    } else if response.hovered() {
         BORDER_ACTIVE
     } else {
         BORDER_HAIRLINE
     };
-    let fg = if emphasis || response.hovered() {
-        TEXT_PRIMARY
-    } else {
-        TEXT_SECONDARY
-    };
 
     let p = ui.painter();
     p.rect(
         rect,
-        egui::Rounding::same(3.0),
+        egui::Rounding::same(4.0),
         bg,
         egui::Stroke::new(1.0_f32, border),
     );
-    let icon_rect = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 8.0), egui::vec2(16.0, 16.0));
-    draw_nav_icon(p, icon_rect, icon, fg);
-    p.text(
-        egui::pos2(rect.left() + 34.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(12.0),
-        fg,
-    );
-    response.clicked()
-}
 
-fn sidebar_plugin_row(
-    ui: &mut egui::Ui,
-    lang: Language,
-    name: &str,
-    enabled: bool,
-    live: bool,
-    active_tab: &mut NavTab,
-) {
-    let led = if !enabled {
-        TEXT_MUTED
-    } else if live {
-        ACCENT
+    let av_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 7.0, rect.center().y - 15.0),
+        egui::vec2(30.0, 30.0),
+    );
+    draw_profile_avatar(
+        p,
+        av_rect,
+        profile.bg_color32(),
+        profile.icon,
+        profile.icon_color32(),
+        if open { ACCENT } else { BORDER_ACTIVE },
+    );
+
+    // Profile name + subtle label
+    let text_x = av_rect.right() + 9.0;
+    let display_name: String = if profile.name.chars().count() > 13 {
+        let mut s: String = profile.name.chars().take(12).collect();
+        s.push('…');
+        s
     } else {
-        STATUS_AMBER
+        profile.name.clone()
     };
-    let state_key = if !enabled {
-        "plugin_state.off"
-    } else if live {
-        "plugin_state.active"
-    } else {
-        "plugin_state.ready"
-    };
-
-    let desired = egui::vec2(ui.available_width(), 30.0);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
-        *active_tab = NavTab::Settings;
-    }
-
-    let p = ui.painter();
-    p.rect(
-        rect,
-        egui::Rounding::same(3.0),
-        if response.hovered() { BG_ELEVATED } else { BG_SURFACE },
-        egui::Stroke::new(
-            1.0_f32,
-            if response.hovered() { BORDER_ACTIVE } else { BORDER_HAIRLINE },
-        ),
-    );
-    p.rect_filled(
-        egui::Rect::from_center_size(egui::pos2(rect.left() + 13.0, rect.center().y), egui::vec2(6.0, 6.0)),
-        0.0,
-        led,
-    );
     p.text(
-        egui::pos2(rect.left() + 25.0, rect.center().y),
+        egui::pos2(text_x, rect.center().y - 6.0),
         egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(12.0),
+        display_name,
+        egui::FontId::proportional(12.5),
         TEXT_PRIMARY,
     );
     p.text(
-        egui::pos2(rect.right() - 10.0, rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        i18n::t(lang, state_key),
-        egui::FontId::monospace(10.5),
+        egui::pos2(text_x, rect.center().y + 8.0),
+        egui::Align2::LEFT_CENTER,
+        sub_label,
+        egui::FontId::monospace(9.5),
         TEXT_MUTED,
     );
+
+    // Subtle up/down chevron on right
+    let cx = rect.right() - 12.0;
+    let cy = rect.center().y;
+    let chev = egui::Stroke::new(1.2_f32, if open { ACCENT } else { TEXT_MUTED });
+    p.line_segment([egui::pos2(cx - 3.0, cy - 2.0), egui::pos2(cx, cy - 5.0)], chev);
+    p.line_segment([egui::pos2(cx + 3.0, cy - 2.0), egui::pos2(cx, cy - 5.0)], chev);
+    p.line_segment([egui::pos2(cx - 3.0, cy + 2.0), egui::pos2(cx, cy + 5.0)], chev);
+    p.line_segment([egui::pos2(cx + 3.0, cy + 2.0), egui::pos2(cx, cy + 5.0)], chev);
+
+    response.clicked()
 }
 
 fn setting_toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, value: &mut bool) -> bool {

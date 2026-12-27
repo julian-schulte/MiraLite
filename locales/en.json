@@ -306,6 +306,30 @@
     "uninstalled_notice": "Removed {{name}}",
     "widget_enabled": "Widget active",
     "widget_enabled_desc": "Include this built-in module in background polling",
-    "repo_label": "Registry: julian-schulte/MiraLite-Plugins"
+    "repo_label": "Registry: julian-schulte/MiraLite-Plugins",
+    "editor_empty_installed": "No widgets installed in this profile.",
+    "open_library": "Open Widget Library →"
+  },
+  "profiles": {
+    "label": "Profile",
+    "switcher_title": "Profiles",
+    "switcher_subtitle": "Each profile stores its own settings, widgets and dashboards.",
+    "active_badge": "ACTIVE",
+    "new_profile": "+ New Profile",
+    "edit": "Edit",
+    "close": "Close",
+    "create_title": "New Profile",
+    "edit_title": "Edit Profile",
+    "name_label": "Profile name",
+    "name_hint": "e.g. Work, Gaming, 3D Print",
+    "clone_current": "Copy current settings & dashboards",
+    "clone_current_desc": "Start from your active profile instead of fresh defaults",
+    "icon_label": "Icon",
+    "bg_color_label": "Background color",
+    "icon_color_label": "Icon color",
+    "save": "Save Profile",
+    "cancel": "Cancel",
+    "delete": "Delete",
+    "name_required": "Enter a profile name."
   }
 }

@@ -4,6 +4,7 @@ mod device;
 mod editor;
 mod i18n;
 mod plugins;
+mod profiles;
 mod renderer;
 mod tray;
 mod ui;
@@ -37,7 +38,7 @@ fn main() -> Result<()> {
         return run_probe();
     }
 
-    let config = AppConfig::load();
+    let (profile_store, config) = profiles::ProfileStore::load_or_init();
 
     if args.iter().any(|a| a == "--test-frame") {
         let use_mv = args.iter().any(|a| a == "--mv");
@@ -254,6 +255,7 @@ fn main() -> Result<()> {
                 }
             };
             Ok(Box::new(ui::MiraApp::new(
+                profile_store,
                 config,
                 config_tx,
                 preview,

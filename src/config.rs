@@ -308,6 +308,18 @@ impl WidgetKind {
         i18n::t(lang, key)
     }
 
+    pub fn plugin_id(self) -> &'static str {
+        match self {
+            WidgetKind::Clock => "clock-date",
+            WidgetKind::Weather => "weather-openmeteo",
+            WidgetKind::Sysmon => "sysmon-telemetry",
+            WidgetKind::Media => "now-playing",
+            WidgetKind::Image => "image-gif",
+            WidgetKind::BambuLab => "bambu-lab",
+            WidgetKind::Wow => "wow-forever",
+        }
+    }
+
     pub fn min_size(self, orientation: Orientation) -> (u8, u8) {
         match orientation {
             Orientation::Landscape => match self {
@@ -553,35 +565,67 @@ impl EditorConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
-    #[serde(default)]
     pub general: GeneralConfig,
     pub device: DeviceConfig,
     pub background: BackgroundConfig,
     pub widgets: WidgetsConfig,
     pub weather: WeatherConfig,
     pub bambulab: BambuConfig,
-    #[serde(default)]
     pub dashboard: DashboardConfig,
-    #[serde(default)]
     pub wow: WowConfig,
-    #[serde(default)]
     pub editor: EditorConfig,
+    pub installed_plugins: Vec<String>,
+    pub plugins_initialized: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let mut cfg = Self {
+            general: GeneralConfig::default(),
+            device: DeviceConfig::default(),
+            background: BackgroundConfig::default(),
+            widgets: WidgetsConfig::default(),
+            weather: WeatherConfig::default(),
+            bambulab: BambuConfig::default(),
+            dashboard: DashboardConfig::default(),
+            wow: WowConfig::default(),
+            editor: EditorConfig::default(),
+            installed_plugins: Self::default_core_plugin_ids(),
+            plugins_initialized: true,
+        };
+        cfg.sanitize();
+        cfg
+    }
 }
 
 impl AppConfig {
-    pub fn config_path() -> PathBuf {
+    pub fn default_core_plugin_ids() -> Vec<String> {
+        vec![
+            "clock-date".to_string(),
+            "weather-openmeteo".to_string(),
+            "sysmon-telemetry".to_string(),
+            "now-playing".to_string(),
+            "image-gif".to_string(),
+        ]
+    }
+
+    pub fn config_dir() -> PathBuf {
         if let Some(dirs) = ProjectDirs::from("de", "miralite", "miralite") {
-            dirs.config_dir().join("config.toml")
+            dirs.config_dir().to_path_buf()
         } else {
-            PathBuf::from("miralite.toml")
+            PathBuf::from(".")
         }
     }
 
-    pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(content) = fs::read_to_string(&path) {
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        if let Ok(content) = fs::read_to_string(path) {
             match toml::from_str::<AppConfig>(&content) {
                 Ok(mut cfg) => {
                     cfg.sanitize();
@@ -595,19 +639,76 @@ impl AppConfig {
         Self::default()
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = Self::config_path();
+    pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create config dir {}", parent.display()))?;
         }
         let encoded = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(&path, encoded)
+        fs::write(path, encoded)
             .with_context(|| format!("Failed to write config {}", path.display()))?;
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub fn load() -> Self {
+        Self::load_from(&Self::config_path())
+    }
+
+    #[allow(dead_code)]
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&Self::config_path())
+    }
+
+    pub fn is_plugin_installed(&self, plugin_id: &str) -> bool {
+        self.installed_plugins.iter().any(|p| p == plugin_id)
+    }
+
+    pub fn is_widget_kind_installed(&self, kind: WidgetKind) -> bool {
+        self.is_plugin_installed(kind.plugin_id())
+    }
+
+    pub fn mark_plugin_installed(&mut self, plugin_id: &str, kind: Option<WidgetKind>) {
+        if !self.installed_plugins.iter().any(|p| p == plugin_id) {
+            self.installed_plugins.push(plugin_id.to_string());
+        }
+        self.plugins_initialized = true;
+        match kind {
+            Some(WidgetKind::Clock) => self.widgets.clock = true,
+            Some(WidgetKind::Weather) => self.widgets.weather = true,
+            Some(WidgetKind::Sysmon) => self.widgets.sysmon = true,
+            Some(WidgetKind::Media) => self.widgets.media = true,
+            Some(WidgetKind::BambuLab) => self.bambulab.enabled = true,
+            Some(WidgetKind::Wow) => self.wow.enabled = true,
+            _ => {}
+        }
+    }
+
+    pub fn mark_plugin_uninstalled(&mut self, plugin_id: &str, kind: Option<WidgetKind>) {
+        self.installed_plugins.retain(|p| p != plugin_id);
+        self.plugins_initialized = true;
+        match kind {
+            Some(WidgetKind::Clock) => self.widgets.clock = false,
+            Some(WidgetKind::Weather) => self.widgets.weather = false,
+            Some(WidgetKind::Sysmon) => self.widgets.sysmon = false,
+            Some(WidgetKind::Media) => self.widgets.media = false,
+            Some(WidgetKind::BambuLab) => self.bambulab.enabled = false,
+            Some(WidgetKind::Wow) => self.wow.enabled = false,
+            _ => {}
+        }
+    }
+
     pub fn sanitize(&mut self) {
+        if !self.plugins_initialized {
+            self.installed_plugins = Self::default_core_plugin_ids();
+            if self.bambulab.enabled {
+                self.installed_plugins.push("bambu-lab".to_string());
+            }
+            if self.wow.enabled {
+                self.installed_plugins.push("wow-forever".to_string());
+            }
+            self.plugins_initialized = true;
+        }
         self.device.brightness = self.device.brightness.min(100);
         self.device.fps = self.device.fps.clamp(1, 10);
         self.device.jpeg_quality = self.device.jpeg_quality.clamp(30, 95);
