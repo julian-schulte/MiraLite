@@ -53,8 +53,9 @@ Before every commit, verify your diff (`git diff`) contains **zero personal or s
   - Every user-facing string in the Desktop UI, D69 canvas, and tray menu must be added to **both** `locales/en.json` (short, punchy English originals) and `locales/de.json` (German) with identical keys and `{{placeholder}}` names.
 - **Tech Noir Visual Language:**
   - Keep the obsidian-carbon palette (`#090A0C` canvas, `#121418` surface, `#20242B` 1px hairlines, Cold Phosphor Mint `#2EE6A6` accent), bundled fonts (*Space Grotesk* + *JetBrains Mono*), and custom vector painter icons (no raw Unicode emoji icons).
-- **Widget Plugins:**
-  - New downloadable widgets, icons, and screenshot galleries belong in the public [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) registry repository.
+- **Widget Plugins & Themes:**
+  - New downloadable widgets, icons, screenshot galleries, and display themes belong in the public [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) registry repository.
+  - AI coding assistants creating custom themes should load the bundled [`miralite-theme-creator`](https://github.com/julian-schulte/MiraLite-Plugins/tree/main/skills/miralite-theme-creator) skill (includes schema rules, D69 OLED contrast constraints, and `scripts/validate_theme.py`).
 
 ---
 

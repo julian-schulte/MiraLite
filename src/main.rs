@@ -6,6 +6,7 @@ mod i18n;
 mod plugins;
 mod profiles;
 mod renderer;
+mod themes;
 mod tray;
 mod ui;
 
@@ -63,6 +64,14 @@ fn main() -> Result<()> {
             .map(String::as_str)
             .ok_or_else(|| anyhow::anyhow!("Usage: miralite --render-preview <output-dir>"))?;
         return run_render_preview(&config, out_dir);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--render-theme-previews") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Usage: miralite --render-theme-previews <output-dir>"))?;
+        return run_render_theme_previews(&config, out_dir);
     }
 
     if args.iter().any(|a| a == "--probe-modes") {
@@ -918,6 +927,36 @@ fn run_render_preview(cfg: &AppConfig, out_dir: &str) -> Result<()> {
     let file_c = std::path::Path::new(out_dir).join("custom_with_image.png");
     img_c.save(&file_c)?;
     println!("Saved {}", file_c.display());
+    Ok(())
+}
+
+fn run_render_theme_previews(cfg: &AppConfig, out_dir: &str) -> Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let mut demo_cfg = cfg.clone();
+    demo_cfg.bambulab.enabled = true;
+    demo_cfg.wow.enabled = true;
+    demo_cfg.editor.pages = editor::default_pages(true);
+    let mut sysmon = SysmonCollector::new();
+    let snap = build_demo_snapshot(&demo_cfg, sysmon.sample());
+    let renderer = DashboardRenderer::new();
+    let empty_frames = std::collections::HashMap::new();
+    let overview = &demo_cfg.editor.pages[0];
+
+    let reg = themes::default_offline_theme_registry();
+    for entry in &reg.themes {
+        let img = renderer.render_page_with_theme(
+            &demo_cfg,
+            &snap,
+            None,
+            overview,
+            &empty_frames,
+            Some((0, 4)),
+            &entry.style,
+        );
+        let file = std::path::Path::new(out_dir).join(format!("{}.png", entry.id));
+        img.save(&file)?;
+        println!("Saved {}", file.display());
+    }
     Ok(())
 }
 

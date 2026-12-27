@@ -4,23 +4,22 @@ use crate::i18n;
 use crate::plugins::sysmon::format_rate;
 use crate::plugins::wow::{format_gold, format_gold_delta};
 use crate::plugins::DashboardSnapshot;
+use crate::themes::{resolve_active_style, BarStyle, FrameStyle, IndicatorStyle, ThemeStyle};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::{Context, Result};
 use image::{DynamicImage, RgbaImage};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use std::collections::HashMap;
 use std::fs;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 const EMBEDDED_SANS: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk.ttf");
 const EMBEDDED_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf");
 
-// Tech Noir OLED palette (high-contrast obsidian carbon + cold phosphor mint)
-const VOID_BG: [u8; 4] = [6, 7, 9, 255];
+// Fallback default constants for legacy single-view methods
 const PANEL_TINT: [u8; 4] = [13, 15, 18, 224];
 const GRID_LINE: [u8; 4] = [31, 36, 44, 255];
 const TICK_MARK: [u8; 4] = [66, 76, 90, 255];
-const SEG_OFF: [u8; 4] = [23, 27, 34, 255];
 
 const TXT_PRIMARY: [u8; 3] = [242, 244, 247];
 const TXT_SECONDARY: [u8; 3] = [148, 158, 172];
@@ -72,6 +71,21 @@ impl DashboardRenderer {
         widget_frames: &HashMap<u64, RgbaImage>,
         carousel_indicator: Option<(usize, usize)>,
     ) -> RgbaImage {
+        let theme = resolve_active_style(cfg);
+        self.render_page_with_theme(cfg, snap, bg_frame, page, widget_frames, carousel_indicator, &theme)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_with_theme(
+        &self,
+        cfg: &AppConfig,
+        snap: &DashboardSnapshot,
+        bg_frame: Option<&RgbaImage>,
+        page: &DashboardPage,
+        widget_frames: &HashMap<u64, RgbaImage>,
+        carousel_indicator: Option<(usize, usize)>,
+        theme: &ThemeStyle,
+    ) -> RgbaImage {
         let (w, h) = cfg.device.orientation.canvas_size();
         let mut pixmap = Pixmap::new(w, h).expect("valid pixmap size");
 
@@ -86,11 +100,13 @@ impl DashboardRenderer {
                 0.0,
                 w as f32,
                 h as f32,
-                Color::from_rgba8(6, 7, 9, alpha),
+                Color::from_rgba8(theme.void_bg[0], theme.void_bg[1], theme.void_bg[2], alpha),
             );
         } else {
-            fill_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, rgba(VOID_BG));
-            draw_frame_outline(&mut pixmap, 10.0, 10.0, w as f32 - 20.0, h as f32 - 20.0);
+            fill_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, rgb_solid(theme.void_bg));
+            if matches!(theme.frame_style, FrameStyle::ReticleHairline | FrameStyle::BrutalistRule) {
+                draw_themed_frame(&mut pixmap, 10.0, 10.0, w as f32 - 20.0, h as f32 - 20.0, theme, false);
+            }
         }
 
         self.render_widget_list(
@@ -101,11 +117,12 @@ impl DashboardRenderer {
             snap,
             page.widgets_for(cfg.device.orientation),
             widget_frames,
+            theme,
         );
 
         if let Some((idx, total)) = carousel_indicator {
             if total > 1 {
-                draw_carousel_ticks(&mut pixmap, w as f32, h as f32, idx, total);
+                draw_carousel_ticks_themed(&mut pixmap, w as f32, h as f32, idx, total, theme);
             }
         }
 
@@ -121,10 +138,11 @@ impl DashboardRenderer {
         view: DashboardView,
         carousel_indicator: Option<(usize, usize)>,
     ) -> RgbaImage {
+        let theme = resolve_active_style(cfg);
         let (w, h) = cfg.device.orientation.canvas_size();
         let mut pixmap = Pixmap::new(w, h).expect("valid pixmap size");
 
-        // 1. Background: true obsidian OLED or custom image/GIF with dim scrim
+        // 1. Background: themed canvas or custom image/GIF with dim scrim
         if let Some(bg) = bg_frame {
             if bg.width() == w && bg.height() == h {
                 pixmap.data_mut().copy_from_slice(bg.as_raw());
@@ -136,7 +154,7 @@ impl DashboardRenderer {
                 0.0,
                 w as f32,
                 h as f32,
-                Color::from_rgba8(6, 7, 9, alpha),
+                Color::from_rgba8(theme.void_bg[0], theme.void_bg[1], theme.void_bg[2], alpha),
             );
         } else {
             fill_rect(
@@ -145,14 +163,13 @@ impl DashboardRenderer {
                 0.0,
                 w as f32,
                 h as f32,
-                rgba(VOID_BG),
+                rgb_solid(theme.void_bg),
             );
-            // Subtle machined carbon inner frame (hairline perimeter + corner reticles)
-            draw_frame_outline(&mut pixmap, 10.0, 10.0, w as f32 - 20.0, h as f32 - 20.0);
+            draw_themed_frame(&mut pixmap, 10.0, 10.0, w as f32 - 20.0, h as f32 - 20.0, &theme, false);
         }
 
         match view {
-            DashboardView::Overview => self.render_overview(&mut pixmap, w, h, cfg, snap),
+            DashboardView::Overview => self.render_overview(&mut pixmap, w, h, cfg, snap, &theme),
             DashboardView::BigClock => self.render_big_clock(&mut pixmap, w, h, cfg, snap),
             DashboardView::BigSysmon => self.render_big_sysmon(&mut pixmap, w, h, cfg, snap),
             DashboardView::BigBambu => self.render_big_bambu(&mut pixmap, w, h, cfg, snap),
@@ -162,7 +179,7 @@ impl DashboardRenderer {
 
         if let Some((idx, total)) = carousel_indicator {
             if total > 1 {
-                draw_carousel_ticks(&mut pixmap, w as f32, h as f32, idx, total);
+                draw_carousel_ticks_themed(&mut pixmap, w as f32, h as f32, idx, total, &theme);
             }
         }
 
@@ -176,10 +193,11 @@ impl DashboardRenderer {
         h: u32,
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
+        theme: &ThemeStyle,
     ) {
         let empty_frames = HashMap::new();
         let widgets = cfg.editor.active_page().widgets_for(cfg.device.orientation);
-        self.render_widget_list(pixmap, w, h, cfg, snap, widgets, &empty_frames);
+        self.render_widget_list(pixmap, w, h, cfg, snap, widgets, &empty_frames, theme);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -192,6 +210,7 @@ impl DashboardRenderer {
         snap: &DashboardSnapshot,
         widgets: &[WidgetInstance],
         widget_frames: &HashMap<u64, RgbaImage>,
+        theme: &ThemeStyle,
     ) {
         let m = 10.0;
         let inner_w = w as f32 - m * 2.0;
@@ -212,26 +231,40 @@ impl DashboardRenderer {
                 ((w as f32) - tw) * 0.5,
                 (h as f32) * 0.5,
                 22.0,
-                TXT_MUTED,
+                theme.text_muted,
             );
             return;
         }
 
-        for inst in widgets {
-            let wx = m + inst.x as f32 * cell_w;
-            let wy = m + inst.y as f32 * cell_h;
-            let ww = inst.w as f32 * cell_w;
-            let wh = inst.h as f32 * cell_h;
+        let half_gap = (theme.cell_gap.clamp(0.0, 12.0)) * 0.5;
+        let always_fill_panel = matches!(
+            theme.frame_style,
+            FrameStyle::SoftCard | FrameStyle::DoubleBezel | FrameStyle::BrutalistRule
+        );
 
-            if has_bg && inst.kind != WidgetKind::Image {
-                fill_rect(pixmap, wx, wy, ww, wh, rgba(PANEL_TINT));
+        for inst in widgets {
+            let wx = m + inst.x as f32 * cell_w + half_gap;
+            let wy = m + inst.y as f32 * cell_h + half_gap;
+            let ww = (inst.w as f32 * cell_w - half_gap * 2.0).max(20.0);
+            let wh = (inst.h as f32 * cell_h - half_gap * 2.0).max(20.0);
+
+            if (has_bg || always_fill_panel) && inst.kind != WidgetKind::Image {
+                draw_themed_panel_fill(pixmap, wx, wy, ww, wh, theme);
             }
 
             match inst.kind {
-                WidgetKind::Clock => self.draw_widget_clock(pixmap, wx, wy, ww, wh, cfg, snap, inst),
-                WidgetKind::Weather => self.draw_widget_weather(pixmap, wx, wy, ww, wh, cfg, snap),
-                WidgetKind::Sysmon => self.draw_widget_sysmon(pixmap, wx, wy, ww, wh, cfg, snap, inst),
-                WidgetKind::Media => self.draw_widget_media(pixmap, wx, wy, ww, wh, cfg, snap, inst),
+                WidgetKind::Clock => {
+                    self.draw_widget_clock(pixmap, wx, wy, ww, wh, cfg, snap, inst, theme)
+                }
+                WidgetKind::Weather => {
+                    self.draw_widget_weather(pixmap, wx, wy, ww, wh, cfg, snap, theme)
+                }
+                WidgetKind::Sysmon => {
+                    self.draw_widget_sysmon(pixmap, wx, wy, ww, wh, cfg, snap, inst, theme)
+                }
+                WidgetKind::Media => {
+                    self.draw_widget_media(pixmap, wx, wy, ww, wh, cfg, snap, inst, theme)
+                }
                 WidgetKind::Image => self.draw_widget_image(
                     pixmap,
                     wx,
@@ -241,12 +274,17 @@ impl DashboardRenderer {
                     cfg,
                     inst,
                     widget_frames.get(&inst.id),
+                    theme,
                 ),
-                WidgetKind::BambuLab => self.draw_widget_bambu(pixmap, wx, wy, ww, wh, cfg, snap),
-                WidgetKind::Wow => self.draw_widget_wow(pixmap, wx, wy, ww, wh, cfg, snap),
+                WidgetKind::BambuLab => {
+                    self.draw_widget_bambu(pixmap, wx, wy, ww, wh, cfg, snap, theme)
+                }
+                WidgetKind::Wow => {
+                    self.draw_widget_wow(pixmap, wx, wy, ww, wh, cfg, snap, theme)
+                }
             }
 
-            draw_frame_outline(pixmap, wx, wy, ww, wh);
+            draw_themed_frame(pixmap, wx, wy, ww, wh, theme, true);
         }
     }
 
@@ -261,6 +299,7 @@ impl DashboardRenderer {
         cfg: &AppConfig,
         inst: &WidgetInstance,
         frame: Option<&RgbaImage>,
+        theme: &ThemeStyle,
     ) {
         if let Some(img) = frame {
             let dst_x = (x.round() as i32) + 1;
@@ -306,17 +345,23 @@ impl DashboardRenderer {
             return;
         }
 
-        // Clean Tech Noir placeholder when no image/GIF is selected yet
+        // Clean themed placeholder when no image/GIF is selected yet
         let lang = cfg.general.language;
-        fill_rect(pixmap, x + 1.0, y + 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0), Color::from_rgba8(10, 12, 15, 255));
+        fill_rect(
+            pixmap,
+            x + 1.0,
+            y + 1.0,
+            (w - 2.0).max(1.0),
+            (h - 2.0).max(1.0),
+            rgb_solid(theme.trace_bg),
+        );
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
-        // Subtle geometric mountain/horizon emblem
         let iw = (w * 0.24).clamp(32.0, 72.0);
         let ih = (iw * 0.62).clamp(20.0, 44.0);
         let ix = cx - iw * 0.5;
         let iy = cy - ih * 0.5 - 12.0;
-        draw_frame_outline(pixmap, ix, iy, iw, ih);
+        draw_themed_frame(pixmap, ix, iy, iw, ih, theme, false);
         let mut pb = PathBuilder::new();
         pb.move_to(ix + 5.0, iy + ih - 5.0);
         pb.line_to(ix + iw * 0.38, iy + ih * 0.36);
@@ -325,7 +370,7 @@ impl DashboardRenderer {
         pb.line_to(ix + iw - 5.0, iy + ih - 5.0);
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
-            paint.set_color(rgba(TICK_MARK));
+            paint.set_color(rgb_solid(theme.tick_mark));
             paint.anti_alias = true;
             let stroke = Stroke { width: 1.5, ..Default::default() };
             pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -344,7 +389,7 @@ impl DashboardRenderer {
             cx - tw * 0.5,
             iy + ih + 24.0,
             14.0,
-            TXT_MUTED,
+            theme.text_muted,
         );
     }
 
@@ -359,6 +404,7 @@ impl DashboardRenderer {
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
         inst: &WidgetInstance,
+        theme: &ThemeStyle,
     ) {
         let lang = cfg.general.language;
         let pad = if w < 360.0 || h < 130.0 { 16.0 } else { 24.0 };
@@ -366,7 +412,7 @@ impl DashboardRenderer {
         let inner_w = (w - pad * 2.0).max(40.0);
 
         if h >= 140.0 {
-            draw_led_square(pixmap, px, y + pad, SIGNAL_MINT);
+            draw_themed_indicator(pixmap, px, y + pad, theme.accent, theme);
             self.draw_text(
                 pixmap,
                 FontKind::Sans,
@@ -374,7 +420,7 @@ impl DashboardRenderer {
                 px + 16.0,
                 y + pad + 10.0,
                 14.0,
-                TXT_MUTED,
+                theme.text_muted,
             );
         }
 
@@ -396,7 +442,7 @@ impl DashboardRenderer {
             px - 2.0,
             time_y,
             time_size,
-            TXT_PRIMARY,
+            theme.text_primary,
         );
 
         if inst.show_seconds && w >= 260.0 {
@@ -410,7 +456,7 @@ impl DashboardRenderer {
                     sec_x,
                     time_y - 2.0,
                     sec_size,
-                    SIGNAL_MINT,
+                    theme.accent,
                 );
             }
         }
@@ -424,11 +470,12 @@ impl DashboardRenderer {
                 px,
                 (time_y + date_size + 18.0).min(y + h - pad),
                 date_size,
-                TXT_SECONDARY,
+                theme.text_secondary,
             );
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_widget_weather(
         &self,
         pixmap: &mut Pixmap,
@@ -438,6 +485,7 @@ impl DashboardRenderer {
         h: f32,
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
+        theme: &ThemeStyle,
     ) {
         let lang = cfg.general.language;
         let pad = if h < 140.0 { 16.0 } else { 24.0 };
@@ -467,7 +515,6 @@ impl DashboardRenderer {
         let cond = snap.weather.condition_label(lang);
 
         if h <= 145.0 {
-            // Compact horizontal strip
             self.draw_text(
                 pixmap,
                 FontKind::Sans,
@@ -475,7 +522,7 @@ impl DashboardRenderer {
                 px,
                 y + pad + 11.0,
                 13.0,
-                TXT_MUTED,
+                theme.text_muted,
             );
             let temp_size = (h * 0.44).min(w * 0.14).clamp(32.0, 54.0);
             self.draw_text(
@@ -485,7 +532,7 @@ impl DashboardRenderer {
                 px - 2.0,
                 y + h - pad - 4.0,
                 temp_size,
-                TXT_PRIMARY,
+                theme.text_primary,
             );
             self.draw_text_right(
                 pixmap,
@@ -494,7 +541,7 @@ impl DashboardRenderer {
                 px + inner_w,
                 y + h * 0.50,
                 19.0,
-                SIGNAL_MINT,
+                theme.accent,
             );
             if w >= 290.0 {
                 self.draw_text_right(
@@ -504,12 +551,11 @@ impl DashboardRenderer {
                     px + inner_w,
                     y + h - pad - 4.0,
                     14.0,
-                    TXT_SECONDARY,
+                    theme.text_secondary,
                 );
             }
         } else {
-            // Tall weather block
-            draw_led_square(pixmap, px, y + pad, SIGNAL_MINT);
+            draw_themed_indicator(pixmap, px, y + pad, theme.accent, theme);
             self.draw_text(
                 pixmap,
                 FontKind::Sans,
@@ -517,11 +563,11 @@ impl DashboardRenderer {
                 px + 16.0,
                 y + pad + 10.0,
                 15.0,
-                TXT_MUTED,
+                theme.text_muted,
             );
             let temp_size = (h * 0.34).min(inner_w * 0.28).clamp(44.0, 112.0);
             let temp_y = y + h * 0.48 + temp_size * 0.16;
-            self.draw_text(pixmap, FontKind::Mono, &temp, px - 2.0, temp_y, temp_size, TXT_PRIMARY);
+            self.draw_text(pixmap, FontKind::Mono, &temp, px - 2.0, temp_y, temp_size, theme.text_primary);
             self.draw_text(
                 pixmap,
                 FontKind::Sans,
@@ -529,9 +575,9 @@ impl DashboardRenderer {
                 px,
                 (temp_y + 42.0).min(y + h - 54.0),
                 (h * 0.11).clamp(20.0, 32.0),
-                SIGNAL_MINT,
+                theme.accent,
             );
-            draw_hline(pixmap, px, y + h - 42.0, inner_w, rgba(GRID_LINE));
+            draw_hline(pixmap, px, y + h - 42.0, inner_w, rgb_solid(theme.grid_line));
             self.draw_text(
                 pixmap,
                 FontKind::Mono,
@@ -539,7 +585,7 @@ impl DashboardRenderer {
                 px,
                 y + h - 16.0,
                 16.0,
-                TXT_SECONDARY,
+                theme.text_secondary,
             );
         }
     }
@@ -555,6 +601,7 @@ impl DashboardRenderer {
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
         inst: &WidgetInstance,
+        theme: &ThemeStyle,
     ) {
         let lang = cfg.general.language;
         let pad = if w < 360.0 { 16.0 } else { 24.0 };
@@ -562,7 +609,7 @@ impl DashboardRenderer {
         let bw = (w - pad * 2.0).max(80.0);
         let segs = ((bw / 15.0) as usize).clamp(10, 36);
 
-        draw_led_square(pixmap, px, y + pad, SIGNAL_MINT);
+        draw_themed_indicator(pixmap, px, y + pad, theme.accent, theme);
         self.draw_text(
             pixmap,
             FontKind::Sans,
@@ -570,7 +617,7 @@ impl DashboardRenderer {
             px + 16.0,
             y + pad + 10.0,
             14.0,
-            TXT_MUTED,
+            theme.text_muted,
         );
 
         let show_trace = inst.show_trace && h >= 295.0;
@@ -586,13 +633,13 @@ impl DashboardRenderer {
 
         // Row 1: CPU
         let r1 = usable_top + 18.0;
-        self.draw_text(pixmap, FontKind::Sans, "CPU", px, r1, lbl_size, TXT_SECONDARY);
+        self.draw_text(pixmap, FontKind::Sans, "CPU", px, r1, lbl_size, theme.text_secondary);
         let cpu_val = match snap.sysmon.cpu_temp {
             Some(t) if w >= 320.0 => format!("{:.0}%  {t:.0}°C", snap.sysmon.cpu_usage),
             _ => format!("{:.0}%", snap.sysmon.cpu_usage),
         };
-        self.draw_text_right(pixmap, FontKind::Mono, &cpu_val, px + bw, r1, val_size, TXT_PRIMARY);
-        draw_segmented_bar(
+        self.draw_text_right(pixmap, FontKind::Mono, &cpu_val, px + bw, r1, val_size, theme.text_primary);
+        draw_themed_bar(
             pixmap,
             px,
             r1 + 10.0,
@@ -600,26 +647,35 @@ impl DashboardRenderer {
             bar_h,
             segs,
             snap.sysmon.cpu_usage / 100.0,
-            load_color(snap.sysmon.cpu_usage),
+            themed_load_color(snap.sysmon.cpu_usage, theme),
+            theme,
         );
 
         let mut offset_after_cpu = 0.0;
         if show_trace {
-            draw_cpu_trace(pixmap, px, r1 + 10.0 + bar_h + 10.0, bw, trace_h - 12.0, &snap.sysmon.cpu_history);
+            draw_themed_cpu_trace(
+                pixmap,
+                px,
+                r1 + 10.0 + bar_h + 10.0,
+                bw,
+                trace_h - 12.0,
+                &snap.sysmon.cpu_history,
+                theme,
+            );
             offset_after_cpu = trace_h;
         }
 
         // Row 2: GPU
         let r2 = r1 + row_step + offset_after_cpu;
-        self.draw_text(pixmap, FontKind::Sans, "GPU", px, r2, lbl_size, TXT_SECONDARY);
+        self.draw_text(pixmap, FontKind::Sans, "GPU", px, r2, lbl_size, theme.text_secondary);
         let gpu_val = match (snap.sysmon.gpu_usage, snap.sysmon.gpu_temp) {
             (Some(u), Some(t)) if w >= 320.0 => format!("{u:.0}%  {t:.0}°C"),
             (Some(u), _) => format!("{u:.0}%"),
             (None, Some(t)) => format!("{t:.0}°C"),
             _ => "--".to_string(),
         };
-        self.draw_text_right(pixmap, FontKind::Mono, &gpu_val, px + bw, r2, val_size, TXT_PRIMARY);
-        draw_segmented_bar(
+        self.draw_text_right(pixmap, FontKind::Mono, &gpu_val, px + bw, r2, val_size, theme.text_primary);
+        draw_themed_bar(
             pixmap,
             px,
             r2 + 10.0,
@@ -627,19 +683,20 @@ impl DashboardRenderer {
             bar_h,
             segs,
             snap.sysmon.gpu_usage.unwrap_or(0.0) / 100.0,
-            load_color(snap.sysmon.gpu_usage.unwrap_or(0.0)),
+            themed_load_color(snap.sysmon.gpu_usage.unwrap_or(0.0), theme),
+            theme,
         );
 
         // Row 3: RAM
         let r3 = r2 + row_step;
-        self.draw_text(pixmap, FontKind::Sans, "RAM", px, r3, lbl_size, TXT_SECONDARY);
+        self.draw_text(pixmap, FontKind::Sans, "RAM", px, r3, lbl_size, theme.text_secondary);
         let ram_val = if w >= 340.0 {
             format!("{:.1}/{:.0} GB", snap.sysmon.ram_used_gb, snap.sysmon.ram_total_gb)
         } else {
             format!("{:.0}%", snap.sysmon.ram_percent)
         };
-        self.draw_text_right(pixmap, FontKind::Mono, &ram_val, px + bw, r3, val_size - 1.0, TXT_PRIMARY);
-        draw_segmented_bar(
+        self.draw_text_right(pixmap, FontKind::Mono, &ram_val, px + bw, r3, val_size - 1.0, theme.text_primary);
+        draw_themed_bar(
             pixmap,
             px,
             r3 + 10.0,
@@ -647,12 +704,13 @@ impl DashboardRenderer {
             bar_h,
             segs,
             snap.sysmon.ram_percent / 100.0,
-            load_color(snap.sysmon.ram_percent),
+            themed_load_color(snap.sysmon.ram_percent, theme),
+            theme,
         );
 
         if show_net {
             let net_y = y + h - 18.0;
-            draw_hline(pixmap, px, net_y - 26.0, bw, rgba(GRID_LINE));
+            draw_hline(pixmap, px, net_y - 26.0, bw, rgb_solid(theme.grid_line));
             let net_size = if w < 350.0 { 14.0 } else { 17.0 };
             self.draw_text(
                 pixmap,
@@ -661,7 +719,7 @@ impl DashboardRenderer {
                 px,
                 net_y,
                 net_size,
-                SIGNAL_MINT,
+                theme.accent,
             );
             self.draw_text_right(
                 pixmap,
@@ -670,7 +728,7 @@ impl DashboardRenderer {
                 px + bw,
                 net_y,
                 net_size,
-                SIGNAL_ICE,
+                theme.accent_secondary,
             );
         }
     }
@@ -686,9 +744,14 @@ impl DashboardRenderer {
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
         inst: &WidgetInstance,
+        theme: &ThemeStyle,
     ) {
         let lang = cfg.general.language;
-        let play_col = if snap.media.is_playing { SIGNAL_MINT } else { TXT_MUTED };
+        let play_col = if snap.media.is_playing {
+            theme.accent
+        } else {
+            theme.text_muted
+        };
         let pad = if h <= 130.0 { 18.0 } else { 24.0 };
         let px = x + pad;
 
@@ -698,7 +761,7 @@ impl DashboardRenderer {
             let mut text_x = px + 28.0;
             if w >= 420.0 {
                 let lbl = i18n::t(lang, "canvas.media_short");
-                self.draw_text(pixmap, FontKind::Sans, &lbl, text_x, cy + 5.0, 14.0, TXT_MUTED);
+                self.draw_text(pixmap, FontKind::Sans, &lbl, text_x, cy + 5.0, 14.0, theme.text_muted);
                 text_x += self.measure_text(FontKind::Sans, &lbl, 14.0) + 18.0;
             }
             let max_chars = (((x + w - pad - text_x) / 10.5) as usize).max(12);
@@ -709,7 +772,7 @@ impl DashboardRenderer {
                 text_x,
                 cy + 7.0,
                 (h * 0.22).clamp(17.0, 24.0),
-                TXT_PRIMARY,
+                theme.text_primary,
             );
         } else {
             let status_txt = if snap.media.is_playing {
@@ -719,7 +782,7 @@ impl DashboardRenderer {
             };
             draw_media_glyph(pixmap, px, y + pad, 16.0, snap.media.is_playing, play_col);
             self.draw_text(pixmap, FontKind::Sans, &status_txt, px + 26.0, y + pad + 13.0, 15.0, play_col);
-            draw_hline(pixmap, px, y + pad + 28.0, (w - pad * 2.0).max(40.0), rgba(GRID_LINE));
+            draw_hline(pixmap, px, y + pad + 28.0, (w - pad * 2.0).max(40.0), rgb_solid(theme.grid_line));
 
             let idle_title = i18n::t(lang, "canvas.media_idle");
             let idle_hint = i18n::t(lang, "canvas.media_hint");
@@ -729,11 +792,12 @@ impl DashboardRenderer {
             let a_size = (t_size * 0.58).clamp(16.0, 30.0);
             let max_t = (((w - pad * 2.0) / (t_size * 0.56)) as usize).max(10);
             let max_a = (((w - pad * 2.0) / (a_size * 0.56)) as usize).max(14);
-            self.draw_text(pixmap, FontKind::Sans, &truncate(title, max_t), px, y + h * 0.58, t_size, TXT_PRIMARY);
-            self.draw_text(pixmap, FontKind::Sans, &truncate(artist, max_a), px, y + h * 0.58 + a_size + 18.0, a_size, TXT_SECONDARY);
+            self.draw_text(pixmap, FontKind::Sans, &truncate(title, max_t), px, y + h * 0.58, t_size, theme.text_primary);
+            self.draw_text(pixmap, FontKind::Sans, &truncate(artist, max_a), px, y + h * 0.58 + a_size + 18.0, a_size, theme.text_secondary);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_widget_bambu(
         &self,
         pixmap: &mut Pixmap,
@@ -743,6 +807,7 @@ impl DashboardRenderer {
         h: f32,
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
+        theme: &ThemeStyle,
     ) {
         let lang = cfg.general.language;
         let pad = if w < 380.0 { 16.0 } else { 24.0 };
@@ -755,27 +820,27 @@ impl DashboardRenderer {
         };
 
         if !cfg.bambulab.enabled && !cfg.general.demo_mode {
-            draw_led_square(pixmap, px, y + pad, TXT_MUTED);
-            self.draw_text(pixmap, FontKind::Sans, &header.to_uppercase(), px + 16.0, y + pad + 10.0, 14.0, TXT_MUTED);
-            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_off"), px, y + h * 0.50, 24.0, TXT_SECONDARY);
-            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_hint_1"), px, y + h * 0.50 + 32.0, 16.0, TXT_MUTED);
+            draw_themed_indicator(pixmap, px, y + pad, theme.text_muted, theme);
+            self.draw_text(pixmap, FontKind::Sans, &header.to_uppercase(), px + 16.0, y + pad + 10.0, 14.0, theme.text_muted);
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_off"), px, y + h * 0.50, 24.0, theme.text_secondary);
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_hint_1"), px, y + h * 0.50 + 32.0, 16.0, theme.text_muted);
             return;
         }
 
         let b = &snap.bambulab;
-        let state_col = bambu_state_color(&b.gcode_state);
-        draw_led_square(pixmap, px, y + pad, state_col);
-        self.draw_text(pixmap, FontKind::Sans, &header.to_uppercase(), px + 16.0, y + pad + 10.0, 14.0, TXT_MUTED);
+        let state_col = themed_bambu_state_color(&b.gcode_state, theme);
+        draw_themed_indicator(pixmap, px, y + pad, state_col, theme);
+        self.draw_text(pixmap, FontKind::Sans, &header.to_uppercase(), px + 16.0, y + pad + 10.0, 14.0, theme.text_muted);
 
         let st_size = (h * 0.11).min(w * 0.08).clamp(22.0, 44.0);
         let pct_size = (st_size * 1.18).clamp(26.0, 54.0);
         let st_y = y + pad + 26.0 + st_size;
         self.draw_text(pixmap, FontKind::Sans, &b.status_label(lang), px, st_y, st_size, state_col);
-        self.draw_text_right(pixmap, FontKind::Mono, &format!("{}%", b.mc_percent), px + bw, st_y + 2.0, pct_size, TXT_PRIMARY);
+        self.draw_text_right(pixmap, FontKind::Mono, &format!("{}%", b.mc_percent), px + bw, st_y + 2.0, pct_size, theme.text_primary);
 
         let segs = ((bw / 15.0) as usize).clamp(12, 36);
         let bar_y = st_y + 16.0;
-        draw_segmented_bar(pixmap, px, bar_y, bw, 18.0, segs, b.mc_percent as f32 / 100.0, state_col);
+        draw_themed_bar(pixmap, px, bar_y, bw, 18.0, segs, b.mc_percent as f32 / 100.0, state_col, theme);
 
         let job = if b.subtask_name.is_empty() {
             i18n::t(lang, "canvas.bambu_no_job")
@@ -784,7 +849,7 @@ impl DashboardRenderer {
         };
         let job_y = bar_y + 46.0;
         if job_y < y + h - 24.0 {
-            self.draw_text(pixmap, FontKind::Sans, &job, px, job_y, 19.0, TXT_PRIMARY);
+            self.draw_text(pixmap, FontKind::Sans, &job, px, job_y, 19.0, theme.text_primary);
         }
 
         let l_cur = b.layer_num.to_string();
@@ -797,16 +862,16 @@ impl DashboardRenderer {
         );
         let meta_y = job_y + 30.0;
         if meta_y < y + h - 14.0 {
-            self.draw_text(pixmap, FontKind::Mono, &truncate(&meta, ((bw / 9.5) as usize).max(18)), px, meta_y, 15.0, TXT_SECONDARY);
+            self.draw_text(pixmap, FontKind::Mono, &truncate(&meta, ((bw / 9.5) as usize).max(18)), px, meta_y, 15.0, theme.text_secondary);
         }
 
         if h >= 285.0 {
             let therm_y = meta_y + 24.0;
-            draw_hline(pixmap, px, therm_y, bw, rgba(GRID_LINE));
+            draw_hline(pixmap, px, therm_y, bw, rgb_solid(theme.grid_line));
             let na = format!("{:.0}", b.nozzle_temp);
             let nb = format!("{:.0}", b.nozzle_temp_2.unwrap_or(b.nozzle_target));
             let nozzle = i18n::t_args(lang, "canvas.bambu_nozzle", &[("a", &na), ("b", &nb)]);
-            self.draw_text(pixmap, FontKind::Mono, &nozzle, px, therm_y + 32.0, 18.0, TXT_PRIMARY);
+            self.draw_text(pixmap, FontKind::Mono, &nozzle, px, therm_y + 32.0, 18.0, theme.text_primary);
 
             let bed_s = format!("{:.0}", b.bed_temp);
             let bed_ch = if let Some(ch) = b.chamber_temp {
@@ -816,16 +881,17 @@ impl DashboardRenderer {
                 let tgt_s = format!("{:.0}", b.bed_target);
                 i18n::t_args(lang, "canvas.bambu_bed", &[("bed", &bed_s), ("target", &tgt_s)])
             };
-            self.draw_text(pixmap, FontKind::Mono, &truncate(&bed_ch, ((bw / 9.0) as usize).max(18)), px, therm_y + 62.0, 15.0, TXT_SECONDARY);
+            self.draw_text(pixmap, FontKind::Mono, &truncate(&bed_ch, ((bw / 9.0) as usize).max(18)), px, therm_y + 62.0, 15.0, theme.text_secondary);
 
             if let Some(ams) = &b.ams_active_tray {
                 if y + h - 18.0 > therm_y + 82.0 {
-                    self.draw_text(pixmap, FontKind::Mono, ams, px, y + h - 18.0, 16.0, SIGNAL_MINT);
+                    self.draw_text(pixmap, FontKind::Mono, ams, px, y + h - 18.0, 16.0, theme.accent);
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_widget_wow(
         &self,
         pixmap: &mut Pixmap,
@@ -835,6 +901,7 @@ impl DashboardRenderer {
         h: f32,
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
+        theme: &ThemeStyle,
     ) {
         let lang = cfg.general.language;
         let pad = if w < 380.0 { 16.0 } else { 24.0 };
@@ -843,16 +910,16 @@ impl DashboardRenderer {
         let wow = &snap.wow;
 
         if !cfg.wow.enabled && !cfg.general.demo_mode {
-            draw_led_square(pixmap, px, y + pad, TXT_MUTED);
-            self.draw_text(pixmap, FontKind::Sans, "WOW BRIDGE", px + 16.0, y + pad + 10.0, 14.0, TXT_MUTED);
-            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_off"), px, y + h * 0.50, 24.0, TXT_SECONDARY);
+            draw_themed_indicator(pixmap, px, y + pad, theme.text_muted, theme);
+            self.draw_text(pixmap, FontKind::Sans, "WOW BRIDGE", px + 16.0, y + pad + 10.0, 14.0, theme.text_muted);
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.bambu_off"), px, y + h * 0.50, 24.0, theme.text_secondary);
             return;
         }
 
         let src_col = match wow.source {
-            crate::plugins::wow::WowDataSource::LivePixel => SIGNAL_MINT,
-            crate::plugins::wow::WowDataSource::SavedVariables => SIGNAL_ICE,
-            crate::plugins::wow::WowDataSource::None => TXT_MUTED,
+            crate::plugins::wow::WowDataSource::LivePixel => theme.accent,
+            crate::plugins::wow::WowDataSource::SavedVariables => theme.accent_secondary,
+            crate::plugins::wow::WowDataSource::None => theme.text_muted,
         };
         let char_hdr = if wow.char_name.is_empty() {
             "WOW BRIDGE".to_string()
@@ -861,18 +928,24 @@ impl DashboardRenderer {
         } else {
             wow.char_name.to_uppercase()
         };
-        draw_led_square(pixmap, px, y + pad, src_col);
-        self.draw_text(pixmap, FontKind::Sans, &truncate(&char_hdr, 20), px + 16.0, y + pad + 10.0, 14.0, TXT_SECONDARY);
+        draw_themed_indicator(pixmap, px, y + pad, src_col, theme);
+        self.draw_text(pixmap, FontKind::Sans, &truncate(&char_hdr, 20), px + 16.0, y + pad + 10.0, 14.0, theme.text_secondary);
         self.draw_text_right(pixmap, FontKind::Mono, &wow.source.badge_label(lang), px + bw, y + pad + 10.0, 13.0, src_col);
 
         let gold_str = format_gold(wow.money_copper);
         let gold_size = (bw * 0.13).min(h * 0.20).clamp(26.0, 56.0);
         let gold_y = y + pad + 34.0 + gold_size;
-        self.draw_text(pixmap, FontKind::Mono, &gold_str, px, gold_y, gold_size, SIGNAL_AMBER);
+        self.draw_text(pixmap, FontKind::Mono, &gold_str, px, gold_y, gold_size, theme.warning);
 
         let delta = wow.session_delta_copper();
         let delta_fmt = format_gold_delta(delta);
-        let delta_col = if delta > 0 { SIGNAL_MINT } else if delta < 0 { SIGNAL_RED } else { TXT_MUTED };
+        let delta_col = if delta > 0 {
+            theme.accent
+        } else if delta < 0 {
+            theme.danger
+        } else {
+            theme.text_muted
+        };
         self.draw_text(
             pixmap,
             FontKind::Mono,
@@ -886,17 +959,23 @@ impl DashboardRenderer {
         if h >= 220.0 {
             let segs = ((bw / 16.0) as usize).clamp(10, 28);
             let bag_y = gold_y + 62.0;
-            draw_hline(pixmap, px, bag_y - 22.0, bw, rgba(GRID_LINE));
-            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.wow_bags_short"), px, bag_y, 14.0, TXT_MUTED);
-            self.draw_text_right(pixmap, FontKind::Mono, &format!("{} / {}", wow.bag_free, wow.bag_total), px + bw, bag_y, 18.0, TXT_PRIMARY);
-            draw_segmented_bar(pixmap, px, bag_y + 10.0, bw, 14.0, segs, wow.bag_used_frac(), SIGNAL_MINT);
+            draw_hline(pixmap, px, bag_y - 22.0, bw, rgb_solid(theme.grid_line));
+            self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.wow_bags_short"), px, bag_y, 14.0, theme.text_muted);
+            self.draw_text_right(pixmap, FontKind::Mono, &format!("{} / {}", wow.bag_free, wow.bag_total), px + bw, bag_y, 18.0, theme.text_primary);
+            draw_themed_bar(pixmap, px, bag_y + 10.0, bw, 14.0, segs, wow.bag_used_frac(), theme.accent, theme);
 
             let dur_y = bag_y + 54.0;
             if dur_y + 24.0 <= y + h - 8.0 {
-                let dur_col = if wow.durability_pct < 30 { SIGNAL_RED } else if wow.durability_pct < 60 { SIGNAL_AMBER } else { SIGNAL_MINT };
-                self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.wow_durability"), px, dur_y, 14.0, TXT_MUTED);
-                self.draw_text_right(pixmap, FontKind::Mono, &format!("{}%", wow.durability_pct), px + bw, dur_y, 18.0, TXT_PRIMARY);
-                draw_segmented_bar(pixmap, px, dur_y + 10.0, bw, 14.0, segs, wow.durability_pct as f32 / 100.0, dur_col);
+                let dur_col = if wow.durability_pct < 30 {
+                    theme.danger
+                } else if wow.durability_pct < 60 {
+                    theme.warning
+                } else {
+                    theme.accent
+                };
+                self.draw_text(pixmap, FontKind::Sans, &i18n::t(lang, "canvas.wow_durability"), px, dur_y, 14.0, theme.text_muted);
+                self.draw_text_right(pixmap, FontKind::Mono, &format!("{}%", wow.durability_pct), px + bw, dur_y, 18.0, theme.text_primary);
+                draw_themed_bar(pixmap, px, dur_y + 10.0, bw, 14.0, segs, wow.durability_pct as f32 / 100.0, dur_col, theme);
             }
         }
     }
@@ -2176,6 +2255,296 @@ fn rgb_solid(c: [u8; 3]) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], 255)
 }
 
+fn themed_load_color(pct: f32, theme: &ThemeStyle) -> [u8; 3] {
+    if pct >= 88.0 {
+        theme.danger
+    } else if pct >= 70.0 {
+        theme.warning
+    } else {
+        theme.accent
+    }
+}
+
+fn themed_bambu_state_color(gcode_state: &str, theme: &ThemeStyle) -> [u8; 3] {
+    match gcode_state {
+        "RUNNING" => theme.accent,
+        "PAUSE" | "PREPARE" => theme.warning,
+        "FAILED" => theme.danger,
+        "FINISH" => theme.accent_secondary,
+        _ => theme.text_muted,
+    }
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
+    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    if r <= 0.5 {
+        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+    }
+    let k = 0.552_284_8 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn draw_themed_panel_fill(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, theme: &ThemeStyle) {
+    let col = rgba(theme.panel_bg);
+    if theme.corner_radius > 0.5 {
+        if let Some(path) = rounded_rect_path(x, y, w, h, theme.corner_radius) {
+            let mut paint = Paint::default();
+            paint.set_color(col);
+            paint.anti_alias = true;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    } else {
+        fill_rect(pixmap, x, y, w, h, col);
+    }
+}
+
+fn draw_themed_frame(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    theme: &ThemeStyle,
+    is_widget: bool,
+) {
+    match theme.frame_style {
+        FrameStyle::ReticleHairline => {
+            let line = rgb_solid(theme.grid_line);
+            draw_hline(pixmap, x, y, w, line);
+            draw_hline(pixmap, x, y + h - 1.0, w, line);
+            draw_vline(pixmap, x, y, h, line);
+            draw_vline(pixmap, x + w - 1.0, y, h, line);
+
+            let tick = rgb_solid(theme.tick_mark);
+            let len = 8.0;
+            draw_hline(pixmap, x, y, len, tick);
+            draw_vline(pixmap, x, y, len, tick);
+            draw_hline(pixmap, x + w - len, y, len, tick);
+            draw_vline(pixmap, x + w - 1.0, y, len, tick);
+            draw_hline(pixmap, x, y + h - 1.0, len, tick);
+            draw_vline(pixmap, x, y + h - len, len, tick);
+            draw_hline(pixmap, x + w - len, y + h - 1.0, len, tick);
+            draw_vline(pixmap, x + w - 1.0, y + h - len, len, tick);
+        }
+        FrameStyle::SoftCard => {
+            if let Some(path) = rounded_rect_path(x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), theme.corner_radius) {
+                let mut paint = Paint::default();
+                paint.set_color(rgb_solid(theme.grid_line));
+                paint.anti_alias = true;
+                let stroke = Stroke { width: 1.25, ..Default::default() };
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+        FrameStyle::DoubleBezel => {
+            let outer = rgb_solid(theme.grid_line);
+            draw_hline(pixmap, x, y, w, outer);
+            draw_hline(pixmap, x, y + h - 1.0, w, outer);
+            draw_vline(pixmap, x, y, h, outer);
+            draw_vline(pixmap, x + w - 1.0, y, h, outer);
+
+            if is_widget && w > 24.0 && h > 24.0 {
+                let inner = Color::from_rgba8(theme.tick_mark[0], theme.tick_mark[1], theme.tick_mark[2], 110);
+                draw_hline(pixmap, x + 3.0, y + 3.0, w - 6.0, inner);
+                draw_hline(pixmap, x + 3.0, y + h - 4.0, w - 6.0, inner);
+                draw_vline(pixmap, x + 3.0, y + 3.0, h - 6.0, inner);
+                draw_vline(pixmap, x + w - 4.0, y + 3.0, h - 6.0, inner);
+            }
+        }
+        FrameStyle::BrutalistRule => {
+            let line = rgb_solid(theme.grid_line);
+            draw_hline(pixmap, x, y, w, line);
+            draw_hline(pixmap, x, y + h - 1.0, w, line);
+            draw_vline(pixmap, x, y, h, line);
+            draw_vline(pixmap, x + w - 1.0, y, h, line);
+            if is_widget {
+                fill_rect(pixmap, x, y, w, 3.0, rgb_solid(theme.tick_mark));
+            }
+        }
+    }
+}
+
+fn draw_themed_indicator(pixmap: &mut Pixmap, x: f32, y: f32, color: [u8; 3], theme: &ThemeStyle) {
+    let col = rgb_solid(color);
+    match theme.indicator_style {
+        IndicatorStyle::SquareLed => fill_rect(pixmap, x, y, 8.0, 8.0, col),
+        IndicatorStyle::RoundDot => {
+            if let Some(path) = PathBuilder::from_circle(x + 4.0, y + 4.0, 4.5) {
+                let mut paint = Paint::default();
+                paint.set_color(col);
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        IndicatorStyle::PillBar => {
+            if let Some(path) = rounded_rect_path(x + 1.0, y - 1.5, 4.0, 12.0, 2.0) {
+                let mut paint = Paint::default();
+                paint.set_color(col);
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_themed_bar(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    segments: usize,
+    frac: f32,
+    color: [u8; 3],
+    theme: &ThemeStyle,
+) {
+    let f = frac.clamp(0.0, 1.0);
+    let on_col = rgb_solid(color);
+    let off_col = rgb_solid(theme.seg_off);
+
+    match theme.bar_style {
+        BarStyle::Segmented => {
+            let segs = segments.max(4);
+            let gap = 3.0;
+            let seg_w = ((w - gap * (segs.saturating_sub(1) as f32)) / segs as f32).max(2.0);
+            let lit = (f * segs as f32).round() as usize;
+            for i in 0..segs {
+                let sx = x + (i as f32) * (seg_w + gap);
+                fill_rect(pixmap, sx, y, seg_w, h, if i < lit { on_col } else { off_col });
+            }
+        }
+        BarStyle::SmoothSolid => {
+            let rad = (h * 0.5).min(6.0);
+            if let Some(track) = rounded_rect_path(x, y, w, h, rad) {
+                let mut paint = Paint::default();
+                paint.set_color(off_col);
+                paint.anti_alias = true;
+                pixmap.fill_path(&track, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let fw = (w * f).max(if f > 0.01 { h } else { 0.0 }).min(w);
+            if fw > 1.0 {
+                if let Some(fill) = rounded_rect_path(x, y, fw, h, rad) {
+                    let mut paint = Paint::default();
+                    paint.set_color(on_col);
+                    paint.anti_alias = true;
+                    pixmap.fill_path(&fill, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        }
+        BarStyle::ThinRail => {
+            let rail_h = 4.0;
+            let ry = y + (h - rail_h) * 0.5;
+            fill_rect(pixmap, x, ry, w, rail_h, off_col);
+            let fw = (w * f).clamp(0.0, w);
+            if fw > 0.5 {
+                fill_rect(pixmap, x, ry, fw, rail_h, on_col);
+                fill_rect(pixmap, (x + fw - 2.0).max(x), y + 1.0, 2.5, (h - 2.0).max(4.0), on_col);
+            }
+        }
+    }
+}
+
+fn draw_themed_cpu_trace(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    history: &[f32],
+    theme: &ThemeStyle,
+) {
+    fill_rect(pixmap, x, y, w, h, rgb_solid(theme.trace_bg));
+    draw_hline(pixmap, x, y, w, rgb_solid(theme.grid_line));
+    draw_hline(pixmap, x, y + h - 1.0, w, rgb_solid(theme.grid_line));
+    draw_hline(
+        pixmap,
+        x,
+        y + h * 0.5,
+        w,
+        Color::from_rgba8(theme.grid_line[0], theme.grid_line[1], theme.grid_line[2], 140),
+    );
+
+    if history.len() < 2 {
+        return;
+    }
+
+    let n = history.len();
+    let step_x = w / (n - 1) as f32;
+    let mut pb_line = PathBuilder::new();
+    let mut pb_fill = PathBuilder::new();
+
+    for (i, &val) in history.iter().enumerate() {
+        let px = x + i as f32 * step_x;
+        let norm = (val / 100.0).clamp(0.0, 1.0);
+        let py = y + h - 3.0 - norm * (h - 6.0);
+        if i == 0 {
+            pb_line.move_to(px, py);
+            pb_fill.move_to(px, y + h - 1.0);
+            pb_fill.line_to(px, py);
+        } else {
+            pb_line.line_to(px, py);
+            pb_fill.line_to(px, py);
+        }
+    }
+    pb_fill.line_to(x + w, y + h - 1.0);
+    pb_fill.close();
+
+    if let Some(fill_path) = pb_fill.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(theme.accent[0], theme.accent[1], theme.accent[2], 38));
+        paint.anti_alias = true;
+        pixmap.fill_path(&fill_path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    if let Some(line_path) = pb_line.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(rgb_solid(theme.accent));
+        paint.anti_alias = true;
+        let stroke = Stroke { width: 2.0, ..Default::default() };
+        pixmap.stroke_path(&line_path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_carousel_ticks_themed(
+    pixmap: &mut Pixmap,
+    w: f32,
+    h: f32,
+    active: usize,
+    total: usize,
+    theme: &ThemeStyle,
+) {
+    let active_w = 26.0;
+    let idle_w = 10.0;
+    let gap = 8.0;
+    let total_w = active_w + ((total.saturating_sub(1)) as f32) * (idle_w + gap);
+    let mut x = (w - total_w) * 0.5;
+    let y = h - 6.0;
+
+    for i in 0..total {
+        let is_active = i == active % total;
+        let tw = if is_active { active_w } else { idle_w };
+        let th = if is_active { 3.0 } else { 2.0 };
+        let col = if is_active {
+            rgb_solid(theme.accent)
+        } else {
+            rgb_solid(theme.tick_mark)
+        };
+        fill_rect(pixmap, x, y - th * 0.5, tw, th, col);
+        x += tw + gap;
+    }
+}
+
 fn load_color(pct: f32) -> [u8; 3] {
     if pct >= 88.0 {
         SIGNAL_RED
@@ -2300,7 +2669,7 @@ fn draw_segmented_bar(
     let lit = ((frac.clamp(0.0, 1.0)) * segs as f32).round() as usize;
 
     let on_col = rgb_solid(color);
-    let off_col = rgba(SEG_OFF);
+    let off_col = Color::from_rgba8(23, 27, 34, 255);
 
     for i in 0..segs {
         let sx = x + (i as f32) * (seg_w + gap);
@@ -2362,28 +2731,6 @@ fn draw_cpu_trace(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, history: 
             ..Default::default()
         };
         pixmap.stroke_path(&line_path, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-fn draw_carousel_ticks(pixmap: &mut Pixmap, w: f32, h: f32, active: usize, total: usize) {
-    let active_w = 26.0;
-    let idle_w = 10.0;
-    let gap = 8.0;
-    let total_w = active_w + ((total.saturating_sub(1)) as f32) * (idle_w + gap);
-    let mut x = (w - total_w) * 0.5;
-    let y = h - 6.0;
-
-    for i in 0..total {
-        let is_active = i == active % total;
-        let tw = if is_active { active_w } else { idle_w };
-        let th = if is_active { 3.0 } else { 2.0 };
-        let col = if is_active {
-            rgb_solid(SIGNAL_MINT)
-        } else {
-            rgba(TICK_MARK)
-        };
-        fill_rect(pixmap, x, y - th * 0.5, tw, th, col);
-        x += tw + gap;
     }
 }
 
