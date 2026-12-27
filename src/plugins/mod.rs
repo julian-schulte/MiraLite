@@ -2,6 +2,7 @@ pub mod background;
 pub mod bambulab;
 pub mod clock;
 pub mod media;
+pub mod registry;
 pub mod sysmon;
 pub mod weather;
 pub mod wow;
