@@ -123,6 +123,19 @@ pub struct ProfileStore {
     base_dir: Option<PathBuf>,
 }
 
+pub fn validate_profile_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 48 {
+        bail!("Invalid profile id length");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        bail!("Invalid characters in profile id '{id}'");
+    }
+    Ok(())
+}
+
 impl ProfileStore {
     fn root_dir(&self) -> PathBuf {
         if let Some(ref d) = self.base_dir {
@@ -156,6 +169,7 @@ impl ProfileStore {
         if let Ok(raw) = fs::read_to_string(&index_path) {
             if let Ok(mut store) = serde_json::from_str::<ProfileStore>(&raw) {
                 store.base_dir = Some(base_dir.clone());
+                store.profiles.retain(|p| validate_profile_id(&p.id).is_ok());
                 if store.profiles.is_empty() {
                     store.profiles.push(ProfileMeta::default_profile());
                 }
@@ -197,6 +211,7 @@ impl ProfileStore {
     }
 
     pub fn save_config_for(&self, id: &str, cfg: &AppConfig) -> Result<()> {
+        validate_profile_id(id)?;
         let path = self.profile_config_path(id);
         cfg.save_to(&path)
     }
@@ -279,6 +294,7 @@ impl ProfileStore {
     }
 
     pub fn switch_to(&mut self, target_id: &str, current_cfg: &AppConfig) -> Result<AppConfig> {
+        validate_profile_id(target_id)?;
         if !self.profiles.iter().any(|p| p.id == target_id) {
             bail!("Profile '{target_id}' not found");
         }
@@ -294,6 +310,7 @@ impl ProfileStore {
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<Option<AppConfig>> {
+        validate_profile_id(id)?;
         if self.profiles.len() <= 1 {
             bail!("Cannot delete the last remaining profile");
         }
@@ -645,6 +662,9 @@ mod tests {
         assert_eq!(switched_back.device.brightness, 42);
         assert_eq!(store.profiles.len(), 1);
         assert!(store.delete_profile("default").is_err());
+        assert!(validate_profile_id("../escape").is_err());
+        assert!(validate_profile_id("bad/id").is_err());
+        assert!(validate_profile_id("gaming-2").is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }

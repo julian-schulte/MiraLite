@@ -2468,10 +2468,10 @@ impl MiraApp {
             return;
         };
 
-        let raw_base = registry.raw_base_url.clone();
-        let filtered: Vec<PluginEntry> = registry
+        let raw_base = registry.raw_base_url.as_str();
+        let filtered: Vec<&PluginEntry> = registry
             .plugins
-            .into_iter()
+            .iter()
             .filter(|entry| {
                 let installed = entry.is_installed(&self.config);
                 self.library_filter.matches(entry, installed)
@@ -2506,7 +2506,7 @@ impl MiraApp {
         // Request icons for visible cards asynchronously
         for entry in &filtered {
             if !entry.icon.is_empty() {
-                let icon_url = entry.resolve_asset_url(&raw_base, &entry.icon);
+                let icon_url = entry.resolve_asset_url(raw_base, &entry.icon);
                 self.library_store.ensure_image_requested(&icon_url);
             }
         }
@@ -2529,7 +2529,7 @@ impl MiraApp {
                 for entry in row {
                     let installed = entry.is_installed(&self.config);
                     let installing = self.library_store.installing_ids.contains(&entry.id);
-                    let icon_url = entry.resolve_asset_url(&raw_base, &entry.icon);
+                    let icon_url = entry.resolve_asset_url(raw_base, &entry.icon);
                     let icon_tex = self.library_textures.get(&icon_url).cloned();
 
                     egui::Frame::none()
@@ -2721,7 +2721,7 @@ impl MiraApp {
                                                         )
                                                         .clicked()
                                                     {
-                                                        install_entry = Some(entry.clone());
+                                                        install_entry = Some((*entry).clone());
                                                     }
                                                 } else {
                                                     if let Some(kind) = entry.widget_kind() {
@@ -2763,7 +2763,7 @@ impl MiraApp {
                                                         )
                                                         .clicked()
                                                     {
-                                                        uninstall_entry = Some(entry.clone());
+                                                        uninstall_entry = Some((*entry).clone());
                                                     }
                                                 }
                                             },
@@ -2782,7 +2782,8 @@ impl MiraApp {
             self.selected_screenshot_idx = 0;
         }
         if let Some(entry) = install_entry {
-            self.library_store.install_plugin(entry, raw_base);
+            self.library_store
+                .install_plugin(entry, raw_base.to_string());
         }
         if let Some(entry) = uninstall_entry {
             self.uninstall_library_widget(&entry);
@@ -3207,8 +3208,8 @@ impl MiraApp {
                 }
             }
 
-            // Quick settings for built-in core widgets (e.g., Weather city + active toggle)
-            if !entry.optional {
+            // Quick settings for installed built-in core widgets (e.g., Weather city + active toggle)
+            if !entry.optional && installed {
                 let mut cfg_changed = false;
                 let mut cfg_immediate = false;
                 match entry.widget_kind() {
@@ -3867,76 +3868,93 @@ impl MiraApp {
                     let active_id = self.profile_store.active_id.clone();
                     let profiles = self.profile_store.profiles.clone();
 
-                    for p in &profiles {
-                        let is_active = p.id == active_id;
-                        egui::Frame::none()
-                            .fill(if is_active { ACCENT_TINT } else { BG_SURFACE })
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                if is_active { ACCENT_EDGE } else { BORDER_HAIRLINE },
-                            ))
-                            .rounding(egui::Rounding::same(3.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (av_rect, av_resp) = ui.allocate_exact_size(
-                                        egui::vec2(32.0, 32.0),
-                                        egui::Sense::click(),
-                                    );
-                                    draw_profile_avatar(
-                                        ui.painter(),
-                                        av_rect,
-                                        p.bg_color32(),
-                                        p.icon,
-                                        p.icon_color32(),
-                                        if is_active { ACCENT } else { BORDER_ACTIVE },
-                                    );
-                                    if av_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        switch_target = Some(p.id.clone());
-                                    }
-
-                                    ui.add_space(4.0);
-                                    let name_resp = ui
-                                        .add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&p.name)
-                                                    .size(13.5)
-                                                    .strong()
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if name_resp.clicked() {
-                                        switch_target = Some(p.id.clone());
-                                    }
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button(i18n::t(lang, "profiles.edit"))
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for p in &profiles {
+                                let is_active = p.id == active_id;
+                                egui::Frame::none()
+                                    .fill(if is_active { ACCENT_TINT } else { BG_SURFACE })
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        if is_active { ACCENT_EDGE } else { BORDER_HAIRLINE },
+                                    ))
+                                    .rounding(egui::Rounding::same(3.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (av_rect, av_resp) = ui.allocate_exact_size(
+                                                egui::vec2(32.0, 32.0),
+                                                egui::Sense::click(),
+                                            );
+                                            draw_profile_avatar(
+                                                ui.painter(),
+                                                av_rect,
+                                                p.bg_color32(),
+                                                p.icon,
+                                                p.icon_color32(),
+                                                if is_active { ACCENT } else { BORDER_ACTIVE },
+                                            );
+                                            if av_resp
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
-                                                start_edit = Some(p.clone());
+                                                switch_target = Some(p.id.clone());
                                             }
-                                            if is_active {
-                                                status_badge(
-                                                    ui,
-                                                    ACCENT,
-                                                    &i18n::t(lang, "profiles.active_badge"),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                        ui.add_space(6.0);
-                    }
+
+                                            ui.add_space(4.0);
+                                            let name_w = if is_active { 126.0 } else { 196.0 };
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(name_w, 28.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.set_max_width(name_w);
+                                                    let name_resp = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&p.name)
+                                                                    .size(13.5)
+                                                                    .strong()
+                                                                    .color(TEXT_PRIMARY),
+                                                            )
+                                                            .truncate()
+                                                            .sense(egui::Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    if name_resp.clicked() {
+                                                        switch_target = Some(p.id.clone());
+                                                    }
+                                                },
+                                            );
+
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button(i18n::t(lang, "profiles.edit"))
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        start_edit = Some(p.clone());
+                                                    }
+                                                    if is_active {
+                                                        status_badge(
+                                                            ui,
+                                                            ACCENT,
+                                                            &i18n::t(lang, "profiles.active_badge"),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        });
 
                     ui.add_space(4.0);
                     hairline_divider(ui);
@@ -4054,11 +4072,16 @@ impl MiraApp {
                                     .size(12.0)
                                     .color(TEXT_SECONDARY),
                             );
-                            ui.add(
+                            let name_edit = ui.add(
                                 egui::TextEdit::singleline(&mut draft.name)
                                     .desired_width(310.0)
                                     .hint_text(i18n::t(lang, "profiles.name_hint")),
                             );
+                            if name_edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                save_clicked = true;
+                            }
                         });
                     });
 

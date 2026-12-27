@@ -6,13 +6,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/julian-schulte/MiraLite-Plugins/main/registry.json";
 pub const DEFAULT_RAW_BASE_URL: &str =
     "https://raw.githubusercontent.com/julian-schulte/MiraLite-Plugins/main/";
+
+const MAX_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PLUGIN_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+pub fn is_allowed_remote_url(url: &str) -> bool {
+    url.starts_with(DEFAULT_RAW_BASE_URL) && !url.contains("..")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginRegistry {
@@ -182,18 +190,26 @@ impl PluginEntry {
     }
 
     pub fn resolve_asset_url(&self, raw_base: &str, rel_path: &str) -> String {
-        if rel_path.starts_with("https://") || rel_path.starts_with("http://") {
-            return rel_path.to_string();
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
+            return String::new();
         }
-        let base = if raw_base.trim().is_empty() {
-            DEFAULT_RAW_BASE_URL
-        } else {
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            return if is_allowed_remote_url(trimmed) {
+                trimmed.to_string()
+            } else {
+                String::new()
+            };
+        }
+        let base = if is_allowed_remote_url(raw_base.trim()) {
             raw_base.trim()
+        } else {
+            DEFAULT_RAW_BASE_URL
         };
         format!(
             "{}/{}",
             base.trim_end_matches('/'),
-            rel_path.trim_start_matches('/')
+            trimmed.trim_start_matches('/')
         )
     }
 
@@ -317,7 +333,7 @@ pub struct PluginLibraryStore {
     client: reqwest::Client,
     tx: mpsc::Sender<LibraryEvent>,
     rx: mpsc::Receiver<LibraryEvent>,
-    pub registry: Option<PluginRegistry>,
+    pub registry: Option<Arc<PluginRegistry>>,
     pub loading_catalog: bool,
     pub catalog_error: Option<String>,
     pub installed_ids: HashSet<String>,
@@ -332,12 +348,13 @@ impl PluginLibraryStore {
     pub fn new(rt: tokio::runtime::Handle) -> Self {
         let client = reqwest::Client::builder()
             .user_agent("MiraLite/0.1")
+            .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let (tx, rx) = mpsc::channel();
         let installed_ids = scan_installed_plugins();
-        let cached = load_cached_registry();
+        let cached = load_cached_registry().map(Arc::new);
 
         let mut store = Self {
             rt,
@@ -438,7 +455,7 @@ impl PluginLibraryStore {
                     self.loading_catalog = false;
                     match res {
                         Ok(reg) => {
-                            self.registry = Some(reg);
+                            self.registry = Some(Arc::new(reg));
                             self.catalog_error = None;
                         }
                         Err(err) => {
@@ -495,28 +512,43 @@ fn save_cached_registry(reg: &PluginRegistry) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_registry(client: &reqwest::Client, url: &str) -> Result<PluginRegistry> {
+async fn fetch_bounded_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if !is_allowed_remote_url(url) {
+        bail!("Blocked untrusted URL: {url}");
+    }
     let resp = client
         .get(url)
         .send()
         .await
         .with_context(|| format!("Failed to fetch {url}"))?;
     if !resp.status().is_success() {
-        bail!("HTTP {} fetching plugin registry", resp.status());
+        bail!("HTTP {} fetching {url}", resp.status());
     }
-    let reg: PluginRegistry = resp
-        .json()
-        .await
-        .context("Failed to parse plugin registry JSON")?;
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            bail!("Response too large ({len} bytes > {max_bytes})");
+        }
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.len() > max_bytes {
+        bail!("Response exceeded size limit ({} > {max_bytes})", bytes.len());
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn fetch_registry(client: &reqwest::Client, url: &str) -> Result<PluginRegistry> {
+    let bytes = fetch_bounded_bytes(client, url, MAX_REGISTRY_BYTES).await?;
+    let reg: PluginRegistry =
+        serde_json::from_slice(&bytes).context("Failed to parse plugin registry JSON")?;
     Ok(reg)
 }
 
 async fn fetch_image(client: &reqwest::Client, url: &str) -> Result<RgbaImage> {
-    let resp = client.get(url).send().await?;
-    if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status());
-    }
-    let bytes = resp.bytes().await?;
+    let bytes = fetch_bounded_bytes(client, url, MAX_IMAGE_BYTES).await?;
     let dyn_img = image::load_from_memory(&bytes).context("Failed to decode remote PNG/JPG")?;
     Ok(dyn_img.to_rgba8())
 }
@@ -537,20 +569,14 @@ async fn download_and_install_plugin(
             wrote_manifest = true;
         }
         let url = entry.resolve_asset_url(raw_base, &f.source);
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await?;
+        match fetch_bounded_bytes(client, &url, MAX_PLUGIN_FILE_BYTES).await {
+            Ok(bytes) => {
                 let dst = install_dir.join(&rel_target);
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(&dst, &bytes)
                     .with_context(|| format!("Failed to write {}", dst.display()))?;
-            }
-            Ok(resp) => {
-                if entry.optional {
-                    bail!("HTTP {} downloading {}", resp.status(), f.source);
-                }
             }
             Err(err) => {
                 if entry.optional {
@@ -649,5 +675,11 @@ mod tests {
         assert!(validate_safe_rel_path("a/../../escape.lua").is_err());
         assert!(validate_safe_rel_path("/etc/passwd").is_err());
         assert!(validate_safe_rel_path(r"addon\evil.lua").is_err());
+
+        // URL host & cleartext-HTTP allowlist checks
+        assert!(is_allowed_remote_url(DEFAULT_REGISTRY_URL));
+        assert!(!is_allowed_remote_url("http://raw.githubusercontent.com/julian-schulte/MiraLite-Plugins/main/registry.json"));
+        assert!(!is_allowed_remote_url("https://evil.example/payload.exe"));
+        assert!(!is_allowed_remote_url("https://raw.githubusercontent.com/julian-schulte/MiraLite-Plugins/main/../other"));
     }
 }
