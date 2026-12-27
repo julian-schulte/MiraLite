@@ -5,8 +5,7 @@ use crate::plugins::sysmon::format_rate;
 use crate::plugins::wow::{format_gold, format_gold_delta};
 use crate::plugins::DashboardSnapshot;
 use crate::themes::{
-    resolve_active_style, BarStyle, ClockFont, FrameStyle, IndicatorStyle, ThemeAnimation,
-    ThemeStyle,
+    resolve_active_style, BarStyle, ClockFont, FrameStyle, IndicatorStyle, ThemeStyle,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::{Context, Result};
@@ -15,13 +14,14 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use std::collections::HashMap;
 use std::fs;
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Rect,
-    Shader, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
+    RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
 const EMBEDDED_SANS: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk.ttf");
 const EMBEDDED_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf");
-const EMBEDDED_RYZONE: &[u8] = include_bytes!("../assets/fonts/ChakraPetch-Bold.ttf");
+const EMBEDDED_RYZONE: &[u8] = include_bytes!("../assets/fonts/Teko-Bold.ttf");
+const EMBEDDED_INTER: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 const EMBEDDED_LIQUID: &[u8] = include_bytes!("../assets/fonts/Audiowide-Regular.ttf");
 const EMBEDDED_BOLD: &[u8] = include_bytes!("../assets/fonts/ArchivoBlack.ttf");
 
@@ -42,6 +42,7 @@ const SIGNAL_ICE: [u8; 3] = [186, 212, 232];
 #[derive(Clone, Copy)]
 enum FontKind {
     Sans,
+    Inter,
     Mono,
     RyzoneDisplay,
     LiquidChrome,
@@ -60,6 +61,8 @@ fn clock_font_for(theme: &ThemeStyle) -> FontKind {
 fn primary_font_for(theme: &ThemeStyle) -> FontKind {
     if theme.body_bold {
         FontKind::BoldDisplay
+    } else if theme.frame_style == FrameStyle::RyzoneHex {
+        FontKind::Inter
     } else {
         FontKind::Sans
     }
@@ -68,6 +71,8 @@ fn primary_font_for(theme: &ThemeStyle) -> FontKind {
 fn value_font_for(theme: &ThemeStyle) -> FontKind {
     if theme.body_bold {
         FontKind::BoldDisplay
+    } else if theme.frame_style == FrameStyle::RyzoneHex {
+        FontKind::Inter
     } else {
         FontKind::Mono
     }
@@ -75,6 +80,7 @@ fn value_font_for(theme: &ThemeStyle) -> FontKind {
 
 pub struct DashboardRenderer {
     sans: Option<FontArc>,
+    inter: Option<FontArc>,
     mono: Option<FontArc>,
     ryzone: Option<FontArc>,
     liquid: Option<FontArc>,
@@ -92,6 +98,9 @@ impl DashboardRenderer {
         let sans = FontArc::try_from_slice(EMBEDDED_SANS)
             .ok()
             .or_else(load_fallback_sans);
+        let inter = FontArc::try_from_slice(EMBEDDED_INTER)
+            .ok()
+            .or_else(|| sans.clone());
         let mono = FontArc::try_from_slice(EMBEDDED_MONO)
             .ok()
             .or_else(|| sans.clone());
@@ -109,6 +118,7 @@ impl DashboardRenderer {
         }
         Self {
             sans,
+            inter,
             mono,
             ryzone,
             liquid,
@@ -189,7 +199,9 @@ impl DashboardRenderer {
             );
         } else {
             fill_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, rgb_solid(theme.void_bg));
-            if matches!(
+            if theme.frame_style == FrameStyle::RyzoneHex {
+                draw_ryzone_cd_backdrop(&mut pixmap, w as f32, h as f32);
+            } else if matches!(
                 theme.frame_style,
                 FrameStyle::ReticleHairline | FrameStyle::BrutalistRule
             ) {
@@ -548,11 +560,14 @@ impl DashboardRenderer {
             );
         }
 
-        // Measure exact width at reference size 100 so custom wide fonts (Audiowide / ArchivoBlack) never clip!
-        let ref_w = self.measure_text(clk_font, &snap.clock.time_str, 100.0).max(180.0);
+        // Measure exact width at reference size 100 so custom fonts (Teko / Audiowide / ArchivoBlack) never clip!
+        let ref_w = self.measure_text(clk_font, &snap.clock.time_str, 100.0).max(120.0);
         let sec_reserve = if inst.show_seconds && w >= 260.0 { 0.77 } else { 0.96 };
         let max_by_w = (inner_w * sec_reserve) / (ref_w / 100.0);
-        let h_factor = if theme.frame_style == FrameStyle::MinimalFlat {
+        let h_factor = if theme.clock_font == ClockFont::RyzoneDisplay {
+            // Teko Bold is condensed with shorter cap height — scale taller for monolithic Brandbook impact
+            if h >= 150.0 { 0.64 } else { 0.82 }
+        } else if theme.frame_style == FrameStyle::MinimalFlat {
             0.60
         } else if h >= 150.0 {
             0.46
@@ -562,9 +577,11 @@ impl DashboardRenderer {
         let max_by_h = h * h_factor;
         let time_size = (max_by_w.min(max_by_h) * (if theme.frame_style == FrameStyle::MinimalFlat { 1.06 } else { 1.0 }))
             .min(max_by_w)
-            .clamp(32.0, 185.0);
+            .clamp(32.0, 210.0);
 
-        let time_y = if theme.frame_style == FrameStyle::MinimalFlat && h >= 150.0 {
+        let time_y = if theme.clock_font == ClockFont::RyzoneDisplay && h >= 150.0 {
+            y + h * 0.56 + time_size * 0.14
+        } else if theme.frame_style == FrameStyle::MinimalFlat && h >= 150.0 {
             y + h * 0.50 + time_size * 0.22
         } else if h >= 150.0 {
             y + h * 0.52 + time_size * 0.14
@@ -678,7 +695,13 @@ impl DashboardRenderer {
                 (13.0 * fs).min(17.0),
                 theme.text_muted,
             );
-            let temp_size = ((h * 0.44).min(w * 0.14) * fs).clamp(32.0, 66.0);
+            let is_ryzone = theme.frame_style == FrameStyle::RyzoneHex;
+            let temp_font = if is_ryzone { FontKind::RyzoneDisplay } else { val_font };
+            let temp_size = if is_ryzone {
+                ((h * 0.62).min(w * 0.20) * fs).clamp(44.0, 86.0)
+            } else {
+                ((h * 0.44).min(w * 0.14) * fs).clamp(32.0, 66.0)
+            };
             let bottom_inset = if theme.frame_style == FrameStyle::MinimalFlat {
                 pad + 7.0
             } else {
@@ -686,7 +709,7 @@ impl DashboardRenderer {
             };
             self.draw_text(
                 pixmap,
-                val_font,
+                temp_font,
                 &temp,
                 px - 2.0,
                 y + h - bottom_inset,
@@ -1013,11 +1036,15 @@ impl DashboardRenderer {
         let hdr_x = if theme.frame_style == FrameStyle::MinimalFlat { px } else { px + 16.0 };
         self.draw_text(pixmap, body_font, &header.to_uppercase(), hdr_x, y + pad + 12.0, (14.0 * fs).min(18.0), theme.text_muted);
 
-        let st_size = ((h * 0.11).min(w * 0.08) * fs).clamp(22.0, 48.0);
-        let pct_size = (st_size * 1.16).clamp(26.0, 58.0);
-        let st_y = y + pad + (24.0 * ps).max(16.0) + st_size;
-        self.draw_text(pixmap, body_font, &b.status_label(lang), px, st_y, st_size, state_col);
-        self.draw_text_right(pixmap, val_font, &format!("{}%", b.mc_percent), px + bw, st_y + 2.0, pct_size, theme.text_primary);
+        let is_ryzone = theme.frame_style == FrameStyle::RyzoneHex;
+        let st_font = if is_ryzone { FontKind::RyzoneDisplay } else { body_font };
+        let pct_font = if is_ryzone { FontKind::RyzoneDisplay } else { val_font };
+        let st_scale = if is_ryzone { 1.36 } else { 1.0 };
+        let st_size = ((h * 0.11).min(w * 0.08) * fs * st_scale).clamp(22.0, 62.0);
+        let pct_size = (st_size * 1.12).clamp(26.0, 68.0);
+        let st_y = y + pad + (24.0 * ps).max(16.0) + st_size * (if is_ryzone { 0.80 } else { 1.0 });
+        self.draw_text(pixmap, st_font, &b.status_label(lang).to_uppercase(), px, st_y, st_size, state_col);
+        self.draw_text_right(pixmap, pct_font, &format!("{}%", b.mc_percent), px + bw, st_y + 2.0, pct_size, theme.text_primary);
 
         let segs = ((bw / 15.0) as usize).clamp(12, 36);
         let bar_h = (18.0 * fs).min(24.0);
@@ -2343,6 +2370,7 @@ impl DashboardRenderer {
     fn font_for(&self, kind: FontKind) -> Option<&FontArc> {
         match kind {
             FontKind::Sans => self.sans.as_ref(),
+            FontKind::Inter => self.inter.as_ref().or(self.sans.as_ref()),
             FontKind::Mono => self.mono.as_ref().or(self.sans.as_ref()),
             FontKind::RyzoneDisplay => self.ryzone.as_ref().or(self.mono.as_ref()),
             FontKind::LiquidChrome => self.liquid.as_ref().or(self.mono.as_ref()),
@@ -2488,7 +2516,7 @@ fn draw_themed_panel_fill(
     w: f32,
     h: f32,
     theme: &ThemeStyle,
-    anim_phase: f32,
+    _anim_phase: f32,
     slot_idx: usize,
 ) {
     if theme.frame_style == FrameStyle::LiquidChrome {
@@ -2531,28 +2559,60 @@ fn draw_themed_panel_fill(
                 };
                 pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 
-                // Animated diagonal liquid-mercury specular glint ribbon
-                if theme.animation == ThemeAnimation::LiquidSheen {
-                    let sweep = ((anim_phase * 0.22 + slot_idx as f32 * 0.19) % 1.8) - 0.4;
-                    let sx = x + sweep * w;
-                    let sheen_w = (w * 0.38).max(90.0);
-                    if let Some(sheen) = LinearGradient::new(
-                        Point::from_xy(sx - sheen_w, y),
-                        Point::from_xy(sx + sheen_w, y + h * 0.7),
-                        vec![
-                            GradientStop::new(0.0, Color::from_rgba8(215, 232, 250, 0)),
-                            GradientStop::new(0.46, Color::from_rgba8(225, 238, 255, 28)),
-                            GradientStop::new(0.50, Color::from_rgba8(255, 255, 255, 48)),
-                            GradientStop::new(0.54, Color::from_rgba8(225, 238, 255, 26)),
-                            GradientStop::new(1.0, Color::from_rgba8(215, 232, 250, 0)),
-                        ],
-                        SpreadMode::Pad,
-                        Transform::identity(),
-                    ) {
-                        paint.shader = sheen;
-                        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-                    }
+                // Crisp static studio diagonal chrome specular sheen ribbon
+                let sweep = 0.44 + ((slot_idx as f32 * 0.19) % 0.36);
+                let sx = x + sweep * w;
+                let sheen_w = (w * 0.36).max(88.0);
+                if let Some(sheen) = LinearGradient::new(
+                    Point::from_xy(sx - sheen_w, y),
+                    Point::from_xy(sx + sheen_w, y + h * 0.72),
+                    vec![
+                        GradientStop::new(0.0, Color::from_rgba8(215, 232, 250, 0)),
+                        GradientStop::new(0.46, Color::from_rgba8(225, 238, 255, 26)),
+                        GradientStop::new(0.50, Color::from_rgba8(255, 255, 255, 44)),
+                        GradientStop::new(0.54, Color::from_rgba8(225, 238, 255, 24)),
+                        GradientStop::new(1.0, Color::from_rgba8(215, 232, 250, 0)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    paint.shader = sheen;
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
                 }
+            }
+        }
+        return;
+    }
+
+    if theme.frame_style == FrameStyle::RyzoneHex {
+        // Authentic RYZONE .glass-panel matte obsidian frosted glass (#1A1A1A)
+        if let Some(path) = rounded_rect_path(x, y, w, h, theme.corner_radius) {
+            let p0 = theme.panel_bg;
+            let top = Color::from_rgba8(
+                p0[0].saturating_add(7),
+                p0[1].saturating_add(8),
+                p0[2].saturating_add(7),
+                p0[3],
+            );
+            let bot = Color::from_rgba8(
+                p0[0].saturating_sub(5),
+                p0[1].saturating_sub(4),
+                p0[2].saturating_sub(5),
+                p0[3].saturating_add(10),
+            );
+            if let Some(grad) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x, y + h),
+                vec![GradientStop::new(0.0, top), GradientStop::new(1.0, bot)],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let paint = Paint {
+                    shader: grad,
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
         return;
@@ -2637,56 +2697,49 @@ fn draw_themed_frame(
             }
         }
         FrameStyle::RyzoneHex => {
-            // Subtle glass rim + glowing animated #00FE00 corner brackets + traveling neon pulse comet
+            // Authentic RYZONE .glass-panel: neutral frosted hairline border + top specular inset + restrained #00FE00 rim-light
             if let Some(path) = rounded_rect_path(x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), theme.corner_radius) {
                 let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(theme.grid_line[0], theme.grid_line[1], theme.grid_line[2], 220));
+                paint.set_color(Color::from_rgba8(255, 255, 255, 28));
                 paint.anti_alias = true;
-                let stroke = Stroke { width: 1.2, ..Default::default() };
+                let stroke = Stroke { width: 1.15, ..Default::default() };
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
-            if is_widget {
-                let pulse = 0.65 + 0.35 * ((anim_phase * 2.4 + slot_idx as f32 * 0.9).sin());
-                let neon_a = (pulse * 255.0) as u8;
-                let neon = Color::from_rgba8(theme.accent[0], theme.accent[1], theme.accent[2], neon_a);
-                let blen = 14.0;
-                // Crisp L-shaped neon corner brackets
-                fill_rect(pixmap, x + 1.0, y + 1.0, blen, 2.0, neon);
-                fill_rect(pixmap, x + 1.0, y + 1.0, 2.0, blen, neon);
-                fill_rect(pixmap, x + w - blen - 1.0, y + 1.0, blen, 2.0, neon);
-                fill_rect(pixmap, x + w - 3.0, y + 1.0, 2.0, blen, neon);
-                fill_rect(pixmap, x + 1.0, y + h - 3.0, blen, 2.0, neon);
-                fill_rect(pixmap, x + 1.0, y + h - blen - 1.0, 2.0, blen, neon);
-                fill_rect(pixmap, x + w - blen - 1.0, y + h - 3.0, blen, 2.0, neon);
-                fill_rect(pixmap, x + w - 3.0, y + h - blen - 1.0, 2.0, blen, neon);
-
-                // Animated neon energy comet gliding along top rail
-                if theme.animation == ThemeAnimation::RyzonePulse && w > 80.0 {
-                    let comet_w = (w * 0.24).clamp(42.0, 120.0);
-                    let pos = ((anim_phase * 0.42 + slot_idx as f32 * 0.27) % 1.0) * (w - comet_w - 8.0);
-                    let cx = x + 4.0 + pos;
-                    if let Some(grad) = LinearGradient::new(
-                        Point::from_xy(cx, y),
-                        Point::from_xy(cx + comet_w, y),
-                        vec![
-                            GradientStop::new(0.0, Color::from_rgba8(0, 254, 0, 0)),
-                            GradientStop::new(0.75, Color::from_rgba8(0, 254, 0, 210)),
-                            GradientStop::new(1.0, Color::from_rgba8(190, 255, 190, 255)),
-                        ],
-                        SpreadMode::Pad,
-                        Transform::identity(),
-                    ) {
-                        if let Some(r) = Rect::from_xywh(cx, y, comet_w, 2.5) {
-                            let paint = Paint {
-                                shader: grad,
-                                anti_alias: false,
-                                ..Default::default()
-                            };
-                            pixmap.fill_rect(r, &paint, Transform::identity(), None);
-                        }
+            if is_widget && w > 64.0 {
+                let pad_r = theme.corner_radius.min(w * 0.25);
+                // Subtle glass inner top highlight (inset 0 1px 0 rgba(255,255,255,0.08))
+                fill_rect(
+                    pixmap,
+                    x + pad_r,
+                    y + 1.5,
+                    (w - pad_r * 2.0).max(4.0),
+                    1.0,
+                    Color::from_rgba8(255, 255, 255, 22),
+                );
+                // Restrained cinematic RYZONE Green edge-highlight (Brand Style Guide §5 Rim-Lighting)
+                let rim_w = ((w - pad_r * 2.0) * 0.34).clamp(44.0, 150.0);
+                if let Some(grad) = LinearGradient::new(
+                    Point::from_xy(x + pad_r, y),
+                    Point::from_xy(x + pad_r + rim_w, y),
+                    vec![
+                        GradientStop::new(0.0, Color::from_rgba8(0, 254, 0, 195)),
+                        GradientStop::new(0.55, Color::from_rgba8(0, 254, 0, 72)),
+                        GradientStop::new(1.0, Color::from_rgba8(0, 254, 0, 0)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    if let Some(r) = Rect::from_xywh(x + pad_r, y + 0.5, rim_w, 2.0) {
+                        let paint = Paint {
+                            shader: grad,
+                            anti_alias: false,
+                            ..Default::default()
+                        };
+                        pixmap.fill_rect(r, &paint, Transform::identity(), None);
                     }
                 }
             }
+            let _ = (anim_phase, slot_idx);
         }
         FrameStyle::LiquidChrome => {
             // Specular metallic gradient rim (bright platinum top-left -> dark gunmetal bottom-right)
@@ -2739,7 +2792,16 @@ fn draw_themed_indicator(pixmap: &mut Pixmap, x: f32, y: f32, color: [u8; 3], th
     match theme.indicator_style {
         IndicatorStyle::SquareLed => fill_rect(pixmap, x, y, 8.0, 8.0, col),
         IndicatorStyle::RoundDot => {
-            if let Some(path) = PathBuilder::from_circle(x + 4.0, y + 4.0, 4.5) {
+            if theme.frame_style == FrameStyle::RyzoneHex {
+                // Soft .zone-eyebrow-dot luminous halo from ryzone.de
+                if let Some(halo) = PathBuilder::from_circle(x + 4.0, y + 4.0, 8.5) {
+                    let mut hp = Paint::default();
+                    hp.set_color(Color::from_rgba8(color[0], color[1], color[2], 54));
+                    hp.anti_alias = true;
+                    pixmap.fill_path(&halo, &hp, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            if let Some(path) = PathBuilder::from_circle(x + 4.0, y + 4.0, 4.0) {
                 let mut paint = Paint::default();
                 paint.set_color(col);
                 paint.anti_alias = true;
@@ -2754,6 +2816,84 @@ fn draw_themed_indicator(pixmap: &mut Pixmap, x: f32, y: f32, color: [u8; 3], th
                 pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
+    }
+}
+
+/// Official RYZONE static Tech-Noir LiquidBackdrop + Blueprint Grid (from ryzone.de CSS).
+fn draw_ryzone_cd_backdrop(pixmap: &mut Pixmap, w: f32, h: f32) {
+    // 1. Deep matte charcoal vertical gradient (#0c0d0c -> #141514 -> #090a09)
+    if let (Some(r), Some(grad)) = (
+        Rect::from_xywh(0.0, 0.0, w, h),
+        LinearGradient::new(
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(0.0, h),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(12, 13, 12, 255)),
+                GradientStop::new(0.50, Color::from_rgba8(20, 21, 20, 255)),
+                GradientStop::new(1.0, Color::from_rgba8(9, 10, 9, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ),
+    ) {
+        let paint = Paint { shader: grad, ..Default::default() };
+        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+    }
+
+    // 2. Subtle upper-right RYZONE Green light source + soft lower-left white ambient
+    if let (Some(r), Some(rg)) = (
+        Rect::from_xywh(0.0, 0.0, w, h),
+        RadialGradient::new(
+            Point::from_xy(w * 0.68, h * 0.24),
+            Point::from_xy(w * 0.68, h * 0.24),
+            w.max(h) * 0.55,
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0, 254, 0, 22)),
+                GradientStop::new(0.40, Color::from_rgba8(0, 254, 0, 8)),
+                GradientStop::new(1.0, Color::from_rgba8(0, 254, 0, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ),
+    ) {
+        let paint = Paint { shader: rg, ..Default::default() };
+        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+    }
+
+    // 3. Delicate Blueprint Technical Grid (24px subtle white + 120px faint RYZONE Green)
+    let fine = Color::from_rgba8(255, 255, 255, 8);
+    let major = Color::from_rgba8(0, 254, 0, 12);
+    let mut gx = 24.0;
+    while gx < w {
+        let is_major = ((gx as i32) % 120) == 0;
+        draw_vline(pixmap, gx, 0.0, h, if is_major { major } else { fine });
+        gx += 24.0;
+    }
+    let mut gy = 24.0;
+    while gy < h {
+        let is_major = ((gy as i32) % 120) == 0;
+        draw_hline(pixmap, 0.0, gy, w, if is_major { major } else { fine });
+        gy += 24.0;
+    }
+
+    // 4. Cinematic outer edge vignette (.backdrop-vignette)
+    if let (Some(r), Some(vig)) = (
+        Rect::from_xywh(0.0, 0.0, w, h),
+        RadialGradient::new(
+            Point::from_xy(w * 0.5, h * 0.48),
+            Point::from_xy(w * 0.5, h * 0.48),
+            w.max(h) * 0.68,
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0, 0, 0, 0)),
+                GradientStop::new(0.55, Color::from_rgba8(2, 3, 2, 48)),
+                GradientStop::new(1.0, Color::from_rgba8(0, 0, 0, 165)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ),
+    ) {
+        let paint = Paint { shader: vig, ..Default::default() };
+        pixmap.fill_rect(r, &paint, Transform::identity(), None);
     }
 }
 

@@ -255,36 +255,36 @@ impl ThemeStyle {
         }
     }
 
-    /// 6. RYZONE Original — Official Carbon Glassmorphism (#101110) + Neon Green (#00FE00) + animated GIF & neon pulse rails.
+    /// 6. RYZONE Original — Official RYZONE Corporate Design: #1A1A1A frosted glass, #00FE00 rim-light, Teko Bold + Inter & blueprint grid.
     pub fn ryzone_original() -> Self {
         Self {
             void_bg: [16, 17, 16],
-            panel_bg: [20, 23, 20, 208],
-            grid_line: [38, 62, 38],
-            tick_mark: [0, 254, 0],
-            seg_off: [26, 34, 26],
-            trace_bg: [13, 17, 13],
+            panel_bg: [26, 26, 26, 218],
+            grid_line: [51, 51, 51],
+            tick_mark: [85, 85, 85],
+            seg_off: [38, 40, 38],
+            trace_bg: [16, 18, 16],
             text_primary: [255, 255, 255],
             text_secondary: [196, 202, 196],
             text_muted: [143, 152, 143],
             accent: [0, 254, 0],
-            accent_secondary: [134, 239, 172],
-            warning: [250, 204, 21],
-            danger: [248, 68, 68],
+            accent_secondary: [214, 222, 214],
+            warning: [245, 194, 66],
+            danger: [240, 68, 68],
             frame_style: FrameStyle::RyzoneHex,
-            bar_style: BarStyle::Segmented,
-            indicator_style: IndicatorStyle::SquareLed,
-            corner_radius: 6.0,
-            cell_gap: 6.0,
+            bar_style: BarStyle::SmoothSolid,
+            indicator_style: IndicatorStyle::RoundDot,
+            corner_radius: 14.0,
+            cell_gap: 10.0,
             clock_font: ClockFont::RyzoneDisplay,
             body_bold: false,
-            font_scale: 1.04,
-            padding_scale: 0.94,
-            animation: ThemeAnimation::RyzonePulse,
+            font_scale: 1.0,
+            padding_scale: 0.98,
+            animation: ThemeAnimation::None,
         }
     }
 
-    /// 7. Liquid Metal — Sculpted dark titanium-mercury surfaces with animated chrome specular sheen & Audiowide clock font.
+    /// 7. Liquid Metal — Sculpted dark titanium-mercury surfaces with brushed chrome specular sheen & Audiowide clock font.
     pub fn liquid_metal() -> Self {
         Self {
             void_bg: [7, 9, 12],
@@ -309,7 +309,7 @@ impl ThemeStyle {
             body_bold: false,
             font_scale: 1.0,
             padding_scale: 0.96,
-            animation: ThemeAnimation::LiquidSheen,
+            animation: ThemeAnimation::None,
         }
     }
 
@@ -486,6 +486,7 @@ pub fn theme_install_dir(theme_id: &str) -> Result<PathBuf> {
     Ok(themes_root_dir().join(theme_id))
 }
 
+#[allow(dead_code)]
 pub fn theme_background_path(theme_id: &str) -> Option<PathBuf> {
     let dir = theme_install_dir(theme_id).ok()?;
     let gif = dir.join("background.gif");
@@ -736,33 +737,33 @@ pub fn default_offline_theme_registry() -> ThemeRegistry {
                 id: "ryzone-original".to_string(),
                 name: "RYZONE Original".to_string(),
                 author: "RYZONE".to_string(),
-                version: "1.0.0".to_string(),
+                version: "1.1.0".to_string(),
                 mode: "dark".to_string(),
-                description: "Official RYZONE Carbon Glassmorphism with #00FE00 Neon Green, animated hexagon GIF backdrop, traveling neon pulses and bold geometric clock.".to_string(),
+                description: "Authentic RYZONE Corporate Design: #1A1A1A frosted glass cards over a blueprint grid, cinematic #00FE00 rim-lighting, and Teko Bold + Inter typography.".to_string(),
                 i18n: HashMap::from([(
                     "de".to_string(),
                     ThemeLocaleOverride {
                         name: Some("RYZONE Original".to_string()),
-                        description: Some("Originales RYZONE Carbon-Glassmorphismus-Theme in #00FE00 Neon-Grün mit animiertem Hexagon-GIF, Neon-Lauflichtern und markanter Uhr.".to_string()),
+                        description: Some("Authentisches RYZONE Corporate Design: #1A1A1A Frosted-Glass-Karten auf Blueprint-Raster, gezieltes #00FE00 Kantenlicht sowie Teko Bold & Inter.".to_string()),
                     },
                 )]),
                 preview: "themes/ryzone-original/preview.png".to_string(),
                 theme_file: "themes/ryzone-original/theme.json".to_string(),
-                background_gif: Some("themes/ryzone-original/background.gif".to_string()),
+                background_gif: None,
                 style: ThemeStyle::ryzone_original(),
             },
             ThemeEntry {
                 id: "liquid-metal".to_string(),
                 name: "Liquid Metal".to_string(),
                 author: "MiraLite".to_string(),
-                version: "1.0.0".to_string(),
+                version: "1.1.0".to_string(),
                 mode: "dark".to_string(),
-                description: "Sculpted dark titanium-mercury surfaces with animated diagonal chrome sheen, metallic rim bevels and futuristic Audiowide clock font.".to_string(),
+                description: "Sculpted dark titanium-mercury cards with diagonal brushed chrome sheen, metallic rim bevels and futuristic Audiowide clock typography.".to_string(),
                 i18n: HashMap::from([(
                     "de".to_string(),
                     ThemeLocaleOverride {
                         name: Some("Liquid Metal".to_string()),
-                        description: Some("Gebürstetes Flüssigmetall-Design mit animiertem Chrom-Lichtreflex, metallischen Kanten und futuristischer Audiowide-Uhrschrift.".to_string()),
+                        description: Some("Gebürstetes Flüssigmetall-Design mit diagonalem Chrom-Lichtreflex, metallischen Kanten und futuristischer Audiowide-Uhrschrift.".to_string()),
                     },
                 )]),
                 preview: "themes/liquid-metal/preview.png".to_string(),

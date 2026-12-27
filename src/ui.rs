@@ -705,20 +705,8 @@ impl eframe::App for MiraApp {
             }
         }
 
-        // Repaint faster while dragging or when an animated theme is visible on the Display preview
-        let active_anim = self
-            .config
-            .theme_style
-            .as_ref()
-            .map_or(false, |t| t.animation != crate::themes::ThemeAnimation::None)
-            || crate::themes::theme_background_path(&self.config.active_theme_id).is_some();
-        let repaint_ms = if self.drag_state.is_some() {
-            16
-        } else if self.active_tab == NavTab::Display && active_anim {
-            95
-        } else {
-            300
-        };
+        // Repaint faster while dragging widgets; calm 300ms cadence otherwise
+        let repaint_ms = if self.drag_state.is_some() { 16 } else { 300 };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         if let Ok(guard) = self.preview.lock() {
