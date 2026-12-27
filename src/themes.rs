@@ -24,6 +24,9 @@ pub enum FrameStyle {
     SoftCard,
     DoubleBezel,
     BrutalistRule,
+    RyzoneHex,
+    LiquidChrome,
+    MinimalFlat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,6 +45,29 @@ pub enum IndicatorStyle {
     SquareLed,
     RoundDot,
     PillBar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockFont {
+    #[default]
+    Mono,
+    RyzoneDisplay,
+    LiquidChrome,
+    BoldMinimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeAnimation {
+    #[default]
+    None,
+    RyzonePulse,
+    LiquidSheen,
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -65,6 +91,16 @@ pub struct ThemeStyle {
     pub indicator_style: IndicatorStyle,
     pub corner_radius: f32,
     pub cell_gap: f32,
+    #[serde(default)]
+    pub clock_font: ClockFont,
+    #[serde(default)]
+    pub body_bold: bool,
+    #[serde(default = "default_one")]
+    pub font_scale: f32,
+    #[serde(default = "default_one")]
+    pub padding_scale: f32,
+    #[serde(default)]
+    pub animation: ThemeAnimation,
 }
 
 impl Default for ThemeStyle {
@@ -95,6 +131,11 @@ impl ThemeStyle {
             indicator_style: IndicatorStyle::SquareLed,
             corner_radius: 0.0,
             cell_gap: 0.0,
+            clock_font: ClockFont::Mono,
+            body_bold: false,
+            font_scale: 1.0,
+            padding_scale: 1.0,
+            animation: ThemeAnimation::None,
         }
     }
 
@@ -119,6 +160,11 @@ impl ThemeStyle {
             indicator_style: IndicatorStyle::RoundDot,
             corner_radius: 10.0,
             cell_gap: 8.0,
+            clock_font: ClockFont::Mono,
+            body_bold: false,
+            font_scale: 1.0,
+            padding_scale: 1.0,
+            animation: ThemeAnimation::None,
         }
     }
 
@@ -143,6 +189,11 @@ impl ThemeStyle {
             indicator_style: IndicatorStyle::PillBar,
             corner_radius: 2.0,
             cell_gap: 4.0,
+            clock_font: ClockFont::Mono,
+            body_bold: false,
+            font_scale: 1.0,
+            padding_scale: 1.0,
+            animation: ThemeAnimation::None,
         }
     }
 
@@ -167,6 +218,11 @@ impl ThemeStyle {
             indicator_style: IndicatorStyle::SquareLed,
             corner_radius: 0.0,
             cell_gap: 0.0,
+            clock_font: ClockFont::Mono,
+            body_bold: false,
+            font_scale: 1.0,
+            padding_scale: 1.0,
+            animation: ThemeAnimation::None,
         }
     }
 
@@ -191,12 +247,107 @@ impl ThemeStyle {
             indicator_style: IndicatorStyle::PillBar,
             corner_radius: 8.0,
             cell_gap: 6.0,
+            clock_font: ClockFont::Mono,
+            body_bold: false,
+            font_scale: 1.0,
+            padding_scale: 1.0,
+            animation: ThemeAnimation::None,
+        }
+    }
+
+    /// 6. RYZONE Original — Official RYZONE Corporate Design: #1A1A1A frosted glass, #00FE00 rim-light, Teko Bold + Inter & blueprint grid.
+    pub fn ryzone_original() -> Self {
+        Self {
+            void_bg: [16, 17, 16],
+            panel_bg: [26, 26, 26, 218],
+            grid_line: [51, 51, 51],
+            tick_mark: [85, 85, 85],
+            seg_off: [38, 40, 38],
+            trace_bg: [16, 18, 16],
+            text_primary: [255, 255, 255],
+            text_secondary: [196, 202, 196],
+            text_muted: [143, 152, 143],
+            accent: [0, 254, 0],
+            accent_secondary: [214, 222, 214],
+            warning: [245, 194, 66],
+            danger: [240, 68, 68],
+            frame_style: FrameStyle::RyzoneHex,
+            bar_style: BarStyle::SmoothSolid,
+            indicator_style: IndicatorStyle::RoundDot,
+            corner_radius: 14.0,
+            cell_gap: 10.0,
+            clock_font: ClockFont::RyzoneDisplay,
+            body_bold: false,
+            font_scale: 1.0,
+            padding_scale: 0.98,
+            animation: ThemeAnimation::None,
+        }
+    }
+
+    /// 7. Liquid Metal — Sculpted dark titanium-mercury surfaces with brushed chrome specular sheen & Audiowide clock font.
+    pub fn liquid_metal() -> Self {
+        Self {
+            void_bg: [7, 9, 12],
+            panel_bg: [24, 29, 37, 246],
+            grid_line: [118, 132, 152],
+            tick_mark: [216, 228, 242],
+            seg_off: [34, 41, 52],
+            trace_bg: [14, 18, 24],
+            text_primary: [246, 249, 252],
+            text_secondary: [188, 200, 216],
+            text_muted: [128, 142, 162],
+            accent: [165, 216, 255],
+            accent_secondary: [216, 226, 238],
+            warning: [245, 194, 107],
+            danger: [244, 106, 122],
+            frame_style: FrameStyle::LiquidChrome,
+            bar_style: BarStyle::SmoothSolid,
+            indicator_style: IndicatorStyle::PillBar,
+            corner_radius: 12.0,
+            cell_gap: 8.0,
+            clock_font: ClockFont::LiquidChrome,
+            body_bold: false,
+            font_scale: 1.0,
+            padding_scale: 0.96,
+            animation: ThemeAnimation::None,
+        }
+    }
+
+    /// 8. Bold Minimal — Ultra-legible large & chunky typography, minimal whitespace, pure zero-noise layout.
+    pub fn bold_minimal() -> Self {
+        Self {
+            void_bg: [4, 4, 4],
+            panel_bg: [8, 8, 8, 255],
+            grid_line: [40, 40, 40],
+            tick_mark: [72, 72, 72],
+            seg_off: [28, 28, 28],
+            trace_bg: [10, 10, 10],
+            text_primary: [255, 255, 255],
+            text_secondary: [212, 212, 212],
+            text_muted: [146, 146, 146],
+            accent: [255, 230, 0],
+            accent_secondary: [0, 229, 255],
+            warning: [255, 149, 0],
+            danger: [255, 59, 48],
+            frame_style: FrameStyle::MinimalFlat,
+            bar_style: BarStyle::SmoothSolid,
+            indicator_style: IndicatorStyle::SquareLed,
+            corner_radius: 0.0,
+            cell_gap: 0.0,
+            clock_font: ClockFont::BoldMinimal,
+            body_bold: true,
+            font_scale: 1.22,
+            padding_scale: 0.48,
+            animation: ThemeAnimation::None,
         }
     }
 
     pub fn builtin_by_id(id: &str) -> Option<Self> {
         match id {
             "tech-noir" => Some(Self::tech_noir()),
+            "ryzone-original" => Some(Self::ryzone_original()),
+            "liquid-metal" => Some(Self::liquid_metal()),
+            "bold-minimal" => Some(Self::bold_minimal()),
             "nordic-slate" => Some(Self::nordic_slate()),
             "amber-cockpit" => Some(Self::amber_cockpit()),
             "swiss-editorial" => Some(Self::swiss_editorial()),
@@ -239,6 +390,8 @@ pub struct ThemeEntry {
     pub preview: String,
     #[serde(default)]
     pub theme_file: String,
+    #[serde(default)]
+    pub background_gif: Option<String>,
     #[serde(default)]
     pub style: ThemeStyle,
 }
@@ -331,6 +484,17 @@ pub fn themes_root_dir() -> PathBuf {
 pub fn theme_install_dir(theme_id: &str) -> Result<PathBuf> {
     validate_theme_id(theme_id)?;
     Ok(themes_root_dir().join(theme_id))
+}
+
+#[allow(dead_code)]
+pub fn theme_background_path(theme_id: &str) -> Option<PathBuf> {
+    let dir = theme_install_dir(theme_id).ok()?;
+    let gif = dir.join("background.gif");
+    if gif.is_file() {
+        Some(gif)
+    } else {
+        None
+    }
 }
 
 pub fn scan_installed_themes() -> HashSet<String> {
@@ -566,7 +730,65 @@ pub fn default_offline_theme_registry() -> ThemeRegistry {
                 )]),
                 preview: "themes/tech-noir/preview.png".to_string(),
                 theme_file: "themes/tech-noir/theme.json".to_string(),
+                background_gif: None,
                 style: ThemeStyle::tech_noir(),
+            },
+            ThemeEntry {
+                id: "ryzone-original".to_string(),
+                name: "RYZONE Original".to_string(),
+                author: "RYZONE".to_string(),
+                version: "1.1.0".to_string(),
+                mode: "dark".to_string(),
+                description: "Authentic RYZONE Corporate Design: #1A1A1A frosted glass cards over a blueprint grid, cinematic #00FE00 rim-lighting, and Teko Bold + Inter typography.".to_string(),
+                i18n: HashMap::from([(
+                    "de".to_string(),
+                    ThemeLocaleOverride {
+                        name: Some("RYZONE Original".to_string()),
+                        description: Some("Authentisches RYZONE Corporate Design: #1A1A1A Frosted-Glass-Karten auf Blueprint-Raster, gezieltes #00FE00 Kantenlicht sowie Teko Bold & Inter.".to_string()),
+                    },
+                )]),
+                preview: "themes/ryzone-original/preview.png".to_string(),
+                theme_file: "themes/ryzone-original/theme.json".to_string(),
+                background_gif: None,
+                style: ThemeStyle::ryzone_original(),
+            },
+            ThemeEntry {
+                id: "liquid-metal".to_string(),
+                name: "Liquid Metal".to_string(),
+                author: "MiraLite".to_string(),
+                version: "1.1.0".to_string(),
+                mode: "dark".to_string(),
+                description: "Sculpted dark titanium-mercury cards with diagonal brushed chrome sheen, metallic rim bevels and futuristic Audiowide clock typography.".to_string(),
+                i18n: HashMap::from([(
+                    "de".to_string(),
+                    ThemeLocaleOverride {
+                        name: Some("Liquid Metal".to_string()),
+                        description: Some("Gebürstetes Flüssigmetall-Design mit diagonalem Chrom-Lichtreflex, metallischen Kanten und futuristischer Audiowide-Uhrschrift.".to_string()),
+                    },
+                )]),
+                preview: "themes/liquid-metal/preview.png".to_string(),
+                theme_file: "themes/liquid-metal/theme.json".to_string(),
+                background_gif: None,
+                style: ThemeStyle::liquid_metal(),
+            },
+            ThemeEntry {
+                id: "bold-minimal".to_string(),
+                name: "Bold Minimal".to_string(),
+                author: "MiraLite".to_string(),
+                version: "1.0.0".to_string(),
+                mode: "dark".to_string(),
+                description: "Maximum-legibility minimalist layout with oversized chunky Archivo Black typography, tight whitespace and 20:1 pure white contrast.".to_string(),
+                i18n: HashMap::from([(
+                    "de".to_string(),
+                    ThemeLocaleOverride {
+                        name: Some("Bold Minimal (Extra Lesbar)".to_string()),
+                        description: Some("Extra gut lesbares, minimalistisches Layout mit großer, fetter Archivo-Black-Schrift, wenig Weißraum und maximalem Kontrast.".to_string()),
+                    },
+                )]),
+                preview: "themes/bold-minimal/preview.png".to_string(),
+                theme_file: "themes/bold-minimal/theme.json".to_string(),
+                background_gif: None,
+                style: ThemeStyle::bold_minimal(),
             },
             ThemeEntry {
                 id: "nordic-slate".to_string(),
@@ -584,6 +806,7 @@ pub fn default_offline_theme_registry() -> ThemeRegistry {
                 )]),
                 preview: "themes/nordic-slate/preview.png".to_string(),
                 theme_file: "themes/nordic-slate/theme.json".to_string(),
+                background_gif: None,
                 style: ThemeStyle::nordic_slate(),
             },
             ThemeEntry {
@@ -602,6 +825,7 @@ pub fn default_offline_theme_registry() -> ThemeRegistry {
                 )]),
                 preview: "themes/amber-cockpit/preview.png".to_string(),
                 theme_file: "themes/amber-cockpit/theme.json".to_string(),
+                background_gif: None,
                 style: ThemeStyle::amber_cockpit(),
             },
             ThemeEntry {
@@ -620,6 +844,7 @@ pub fn default_offline_theme_registry() -> ThemeRegistry {
                 )]),
                 preview: "themes/swiss-editorial/preview.png".to_string(),
                 theme_file: "themes/swiss-editorial/theme.json".to_string(),
+                background_gif: None,
                 style: ThemeStyle::swiss_editorial(),
             },
             ThemeEntry {
@@ -638,6 +863,7 @@ pub fn default_offline_theme_registry() -> ThemeRegistry {
                 )]),
                 preview: "themes/cobalt-glass/preview.png".to_string(),
                 theme_file: "themes/cobalt-glass/theme.json".to_string(),
+                background_gif: None,
                 style: ThemeStyle::cobalt_glass(),
             },
         ],
@@ -713,6 +939,13 @@ async fn download_theme_package(
         }
     }
 
+    if let Some(bg_rel) = final_entry.background_gif.as_deref() {
+        let bg_url = final_entry.resolve_asset_url(raw_base, bg_rel);
+        if let Ok(bytes) = fetch_bounded(client, &bg_url, MAX_PREVIEW_IMG_BYTES).await {
+            let _ = fs::write(dir.join("background.gif"), &bytes);
+        }
+    }
+
     fs::write(
         dir.join("theme.json"),
         serde_json::to_string_pretty(&final_entry)?,
@@ -725,9 +958,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn five_curated_themes_serialize_and_have_unique_ids() {
+    fn curated_themes_serialize_and_have_unique_ids() {
         let reg = default_offline_theme_registry();
-        assert_eq!(reg.themes.len(), 5);
+        assert_eq!(reg.themes.len(), 8);
         let mut ids = HashSet::new();
         for t in &reg.themes {
             assert!(validate_theme_id(&t.id).is_ok());

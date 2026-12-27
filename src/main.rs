@@ -395,6 +395,7 @@ fn render_and_send_loop(
     let mut carousel_index: usize = 0;
     let mut last_carousel_switch = Instant::now();
     let mut last_skip_seen = carousel_skip.load(Ordering::Relaxed);
+    let mut last_hid_push = Instant::now() - Duration::from_secs(10);
 
     loop {
         let mut cfg = cfg_rx.borrow().clone();
@@ -538,7 +539,9 @@ fn render_and_send_loop(
                 }
             }
 
-            if failed.is_none() && cfg.device.screen_on {
+            let hid_interval = Duration::from_millis(1000 / u64::from(cfg.device.fps.clamp(1, 10)));
+            if failed.is_none() && cfg.device.screen_on && last_hid_push.elapsed() >= hid_interval {
+                last_hid_push = Instant::now();
                 match renderer.encode_for_hardware(&canvas, &cfg) {
                     Ok((jpeg, w, h)) => {
                         if let Err(e) = d.send_jpeg_frame(&jpeg, w, h) {
@@ -952,6 +955,7 @@ fn run_render_theme_previews(cfg: &AppConfig, out_dir: &str) -> Result<()> {
             &empty_frames,
             Some((0, 4)),
             &entry.style,
+            0.0,
         );
         let file = std::path::Path::new(out_dir).join(format!("{}.png", entry.id));
         img.save(&file)?;

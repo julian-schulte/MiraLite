@@ -705,7 +705,7 @@ impl eframe::App for MiraApp {
             }
         }
 
-        // Repaint faster while dragging so snapping feels silky-smooth
+        // Repaint faster while dragging widgets; calm 300ms cadence otherwise
         let repaint_ms = if self.drag_state.is_some() { 16 } else { 300 };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
@@ -3768,6 +3768,9 @@ impl MiraApp {
                                                 FrameStyle::SoftCard => "themes.style_soft_card",
                                                 FrameStyle::DoubleBezel => "themes.style_double_bezel",
                                                 FrameStyle::BrutalistRule => "themes.style_brutalist",
+                                                FrameStyle::RyzoneHex => "themes.style_ryzone_hex",
+                                                FrameStyle::LiquidChrome => "themes.style_liquid_chrome",
+                                                FrameStyle::MinimalFlat => "themes.style_minimal_flat",
                                             },
                                         );
                                         let bar_lbl = i18n::t(
