@@ -1,4 +1,5 @@
 use crate::i18n::{self, Language};
+use crate::themes::ThemeStyle;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -579,6 +580,14 @@ pub struct AppConfig {
     pub editor: EditorConfig,
     pub installed_plugins: Vec<String>,
     pub plugins_initialized: bool,
+    #[serde(default = "default_theme_id")]
+    pub active_theme_id: String,
+    #[serde(default)]
+    pub theme_style: Option<ThemeStyle>,
+}
+
+fn default_theme_id() -> String {
+    "tech-noir".to_string()
 }
 
 impl Default for AppConfig {
@@ -595,6 +604,8 @@ impl Default for AppConfig {
             editor: EditorConfig::default(),
             installed_plugins: Self::default_core_plugin_ids(),
             plugins_initialized: true,
+            active_theme_id: default_theme_id(),
+            theme_style: None,
         };
         cfg.sanitize();
         cfg

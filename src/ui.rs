@@ -12,6 +12,7 @@ use crate::plugins::wow::{format_gold, WowState};
 use crate::profiles::{
     draw_profile_avatar, ProfileIcon, ProfileMeta, ProfileStore, BG_SWATCHES, ICON_SWATCHES,
 };
+use crate::themes::{BarStyle, FrameStyle, ThemeEntry, ThemeLibraryStore, ThemeStyle};
 use eframe::egui;
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -47,7 +48,43 @@ const STATUS_RED: egui::Color32 = egui::Color32::from_rgb(240, 72, 72);
 enum NavTab {
     Display,
     Library,
+    Themes,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeFilter {
+    All,
+    Dark,
+    Light,
+    Installed,
+}
+
+impl ThemeFilter {
+    const ALL: [ThemeFilter; 4] = [
+        ThemeFilter::All,
+        ThemeFilter::Dark,
+        ThemeFilter::Light,
+        ThemeFilter::Installed,
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            ThemeFilter::All => "themes.filter_all",
+            ThemeFilter::Dark => "themes.filter_dark",
+            ThemeFilter::Light => "themes.filter_light",
+            ThemeFilter::Installed => "themes.filter_installed",
+        }
+    }
+
+    fn matches(self, entry: &ThemeEntry, installed: bool) -> bool {
+        match self {
+            ThemeFilter::All => true,
+            ThemeFilter::Dark => !entry.style.is_light(),
+            ThemeFilter::Light => entry.style.is_light(),
+            ThemeFilter::Installed => installed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +134,7 @@ impl LibraryFilter {
 enum NavIcon {
     Display,
     Library,
+    Themes,
     Settings,
 }
 
@@ -232,6 +270,10 @@ pub struct MiraApp {
     library_filter: LibraryFilter,
     selected_library_plugin: Option<String>,
     selected_screenshot_idx: usize,
+    // Themes tab state
+    theme_store: ThemeLibraryStore,
+    theme_textures: HashMap<String, egui::TextureHandle>,
+    theme_filter: ThemeFilter,
 }
 
 impl MiraApp {
@@ -277,12 +319,15 @@ impl MiraApp {
             undo_stack: Vec::new(),
             last_preview_rect: None,
             editor_notice: None,
-            library_store: PluginLibraryStore::new(rt_handle),
+            library_store: PluginLibraryStore::new(rt_handle.clone()),
             library_textures: HashMap::new(),
             library_search: String::new(),
             library_filter: LibraryFilter::All,
             selected_library_plugin: None,
             selected_screenshot_idx: 0,
+            theme_store: ThemeLibraryStore::new(rt_handle),
+            theme_textures: HashMap::new(),
+            theme_filter: ThemeFilter::All,
         }
     }
 
@@ -586,6 +631,51 @@ impl eframe::App for MiraApp {
             }
         }
 
+        // Poll async Themes catalog / download events
+        let newly_installed_themes = self.theme_store.poll_events();
+        if !newly_installed_themes.is_empty() {
+            let lang_now = self.lang();
+            for (theme_id, style) in newly_installed_themes {
+                self.config.active_theme_id = theme_id.clone();
+                self.config.theme_style = Some(style);
+                let display_name = self
+                    .theme_store
+                    .registry
+                    .as_ref()
+                    .and_then(|r| r.themes.iter().find(|t| t.id == theme_id))
+                    .map(|t| t.display_name(lang_now).to_string())
+                    .unwrap_or(theme_id);
+                self.theme_store.status_notice = Some((
+                    i18n::t_args(lang_now, "themes.applied_notice", &[("name", &display_name)]),
+                    true,
+                ));
+            }
+            self.push_config(true);
+        }
+
+        // Lazily upload decoded remote theme preview PNGs to GPU textures
+        if !self.theme_store.loaded_previews.is_empty() {
+            let pending_urls: Vec<String> = self
+                .theme_store
+                .loaded_previews
+                .keys()
+                .filter(|u| !self.theme_textures.contains_key(*u))
+                .cloned()
+                .collect();
+            for url in pending_urls {
+                if let Some(img) = self.theme_store.loaded_previews.remove(&url) {
+                    let size = [img.width() as usize, img.height() as usize];
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    let tex = ctx.load_texture(
+                        format!("theme_img_{url}"),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.theme_textures.insert(url, tex);
+                }
+            }
+        }
+
         // Escape closes profile overlays or returns from Widget Library detail view
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.profile_editor.is_some() {
@@ -779,6 +869,13 @@ impl eframe::App for MiraApp {
                     NavIcon::Library,
                     &i18n::t(lang, "nav.widgets"),
                 );
+                nav_item(
+                    ui,
+                    &mut self.active_tab,
+                    NavTab::Themes,
+                    NavIcon::Themes,
+                    &i18n::t(lang, "nav.themes"),
+                );
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(2.0);
@@ -842,6 +939,7 @@ impl eframe::App for MiraApp {
                     .show(ui, |ui| match self.active_tab {
                         NavTab::Display => self.render_display_tab(ctx, ui, live_page_id),
                         NavTab::Library => self.render_library_tab(ui, &weather_state),
+                        NavTab::Themes => self.render_themes_tab(ui),
                         NavTab::Settings => {
                             self.render_settings_tab(ui, &bambu_state, &wow_state)
                         }
@@ -3366,6 +3464,494 @@ impl MiraApp {
         }
     }
 
+    fn render_themes_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+
+        // Header + Refresh action
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                page_header(
+                    ui,
+                    &i18n::t(lang, "themes.title"),
+                    &i18n::t(lang, "themes.subtitle"),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if self.theme_store.loading_catalog {
+                    i18n::t(lang, "library.syncing")
+                } else {
+                    i18n::t(lang, "library.refresh")
+                };
+                if ui
+                    .add_enabled(
+                        !self.theme_store.loading_catalog,
+                        egui::Button::new(egui::RichText::new(lbl).size(12.0).color(TEXT_PRIMARY)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.theme_store.refresh_catalog();
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+
+        // Filter bar + Repo source label
+        surface_panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for filter in ThemeFilter::ALL {
+                    let active = self.theme_filter == filter;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(i18n::t(lang, filter.label_key()))
+                            .size(12.0)
+                            .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                    )
+                    .fill(if active { ACCENT_TINT } else { BG_ELEVATED })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if active { ACCENT_EDGE } else { BORDER_HAIRLINE },
+                    ))
+                    .rounding(egui::Rounding::same(3.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.theme_filter = filter;
+                    }
+                }
+                if ui.available_width() >= 250.0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "library.repo_label"))
+                                .size(11.0)
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                }
+            });
+        });
+
+        if let Some((msg, ok)) = &self.theme_store.status_notice {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(12.0)
+                    .monospace()
+                    .color(if *ok { ACCENT } else { STATUS_RED }),
+            );
+        }
+
+        if let Some(err) = &self.theme_store.catalog_error {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(i18n::t_args(lang, "library.cached_notice", &[("error", err)]))
+                    .size(12.0)
+                    .color(STATUS_AMBER),
+            );
+        }
+
+        ui.add_space(14.0);
+
+        let Some(registry) = self.theme_store.registry.clone() else {
+            return;
+        };
+
+        let raw_base = registry.raw_base_url.as_str();
+        let active_id = self.config.active_theme_id.clone();
+
+        let filtered: Vec<&ThemeEntry> = registry
+            .themes
+            .iter()
+            .filter(|t| {
+                let installed =
+                    t.id == "tech-noir" || self.theme_store.installed_ids.contains(&t.id);
+                self.theme_filter.matches(t, installed)
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            surface_panel(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "themes.empty_filter"))
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .button(i18n::t(lang, "library.reset_filters"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.theme_filter = ThemeFilter::All;
+                    }
+                    ui.add_space(12.0);
+                });
+            });
+            return;
+        }
+
+        // Request remote preview PNGs asynchronously
+        for entry in &filtered {
+            if !entry.preview.is_empty() {
+                let url = entry.resolve_asset_url(raw_base, &entry.preview);
+                self.theme_store.ensure_preview_requested(&url);
+            }
+        }
+
+        // Responsive 2-column grid of Theme Cards
+        let avail_w = ui.available_width();
+        let cols = if avail_w >= 790.0 { 2 } else { 1 };
+        let gap = 14.0;
+        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(290.0);
+        let inner_w = (card_w - 30.0).max(250.0);
+
+        let mut apply_local: Option<(String, ThemeStyle, String)> = None;
+        let mut download_apply: Option<ThemeEntry> = None;
+        let mut uninstall_theme: Option<(String, String)> = None;
+
+        for row in filtered.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for entry in row {
+                    let is_active = entry.id == active_id;
+                    let is_installed = entry.id == "tech-noir"
+                        || self.theme_store.installed_ids.contains(&entry.id);
+                    let is_downloading = self.theme_store.installing_ids.contains(&entry.id);
+                    let preview_url = entry.resolve_asset_url(raw_base, &entry.preview);
+                    let preview_tex = self.theme_textures.get(&preview_url);
+
+                    egui::Frame::none()
+                        .fill(BG_SURFACE)
+                        .stroke(egui::Stroke::new(
+                            if is_active { 1.4_f32 } else { 1.0_f32 },
+                            if is_active { ACCENT_EDGE } else { BORDER_HAIRLINE },
+                        ))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(14.0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+
+                                    // 1. 1280x480 Aspect Theme Preview (real PNG or crisp live mockup fallback)
+                                    let preview_h = (inner_w * (480.0 / 1280.0)).clamp(112.0, 185.0);
+                                    let (p_rect, p_resp) = ui.allocate_exact_size(
+                                        egui::vec2(inner_w, preview_h),
+                                        egui::Sense::click(),
+                                    );
+                                    let p_resp =
+                                        p_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let p = ui.painter();
+                                    if let Some(tex) = preview_tex {
+                                        p.rect_filled(p_rect, egui::Rounding::same(3.0), BG_INPUT);
+                                        p.image(
+                                            tex.id(),
+                                            p_rect.shrink(1.0),
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    } else {
+                                        draw_theme_mini_preview(p, p_rect, &entry.style);
+                                    }
+                                    p.rect_stroke(
+                                        p_rect,
+                                        egui::Rounding::same(3.0),
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            if is_active { ACCENT } else { BORDER_ACTIVE },
+                                        ),
+                                    );
+
+                                    if p_resp.clicked() && !is_active {
+                                        if is_installed {
+                                            apply_local = Some((
+                                                entry.id.clone(),
+                                                entry.style.clone(),
+                                                entry.display_name(lang).to_string(),
+                                            ));
+                                        } else {
+                                            download_apply = Some((*entry).clone());
+                                        }
+                                    }
+
+                                    ui.add_space(10.0);
+
+                                    // 2. Title + Active/Mode Status Badge
+                                    ui.horizontal(|ui| {
+                                        let title_w = (inner_w - 110.0).max(110.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(title_w, 22.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(title_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            entry.display_name(lang),
+                                                        )
+                                                        .size(15.0)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (col, txt) = if is_active {
+                                                    (ACCENT, i18n::t(lang, "themes.badge_active"))
+                                                } else if is_installed {
+                                                    (
+                                                        TEXT_SECONDARY,
+                                                        i18n::t(lang, "themes.badge_installed"),
+                                                    )
+                                                } else if entry.style.is_light() {
+                                                    (
+                                                        STATUS_AMBER,
+                                                        i18n::t(lang, "themes.mode_light"),
+                                                    )
+                                                } else {
+                                                    (TEXT_MUTED, i18n::t(lang, "themes.mode_dark"))
+                                                };
+                                                status_badge(ui, col, &txt);
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(4.0);
+
+                                    // 3. Palette Swatches + Structural Style Tags
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                        let swatches = [
+                                            entry.style.void_bg,
+                                            [
+                                                entry.style.panel_bg[0],
+                                                entry.style.panel_bg[1],
+                                                entry.style.panel_bg[2],
+                                            ],
+                                            entry.style.text_primary,
+                                            entry.style.accent,
+                                            entry.style.warning,
+                                        ];
+                                        for c in swatches {
+                                            let (sr, _) = ui.allocate_exact_size(
+                                                egui::vec2(14.0, 14.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect(
+                                                sr,
+                                                egui::Rounding::same(2.0),
+                                                egui::Color32::from_rgb(c[0], c[1], c[2]),
+                                                egui::Stroke::new(1.0_f32, BORDER_ACTIVE),
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        let frame_lbl = i18n::t(
+                                            lang,
+                                            match entry.style.frame_style {
+                                                FrameStyle::ReticleHairline => "themes.style_reticle",
+                                                FrameStyle::SoftCard => "themes.style_soft_card",
+                                                FrameStyle::DoubleBezel => "themes.style_double_bezel",
+                                                FrameStyle::BrutalistRule => "themes.style_brutalist",
+                                            },
+                                        );
+                                        let bar_lbl = i18n::t(
+                                            lang,
+                                            match entry.style.bar_style {
+                                                BarStyle::Segmented => "themes.bar_segmented",
+                                                BarStyle::SmoothSolid => "themes.bar_smooth",
+                                                BarStyle::ThinRail => "themes.bar_thin_rail",
+                                            },
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!("{frame_lbl} · {bar_lbl}"))
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+
+                                    ui.add_space(8.0);
+
+                                    // 4. Full-width Description Text Block
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(inner_w, 40.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.set_width(inner_w);
+                                            ui.set_min_height(40.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(entry.display_desc(lang))
+                                                        .size(12.2)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
+                                    );
+
+                                    ui.add_space(10.0);
+                                    hairline_divider(ui);
+                                    ui.add_space(8.0);
+
+                                    // 5. Footer Actions
+                                    ui.horizontal(|ui| {
+                                        if is_installed && entry.id != "tech-noir" {
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new(i18n::t(
+                                                        lang,
+                                                        "themes.uninstall",
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(STATUS_RED),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                uninstall_theme = Some((
+                                                    entry.id.clone(),
+                                                    entry.display_name(lang).to_string(),
+                                                ));
+                                            }
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if is_active {
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(i18n::t(
+                                                            lang,
+                                                            "themes.active_btn",
+                                                        ))
+                                                        .size(12.0)
+                                                        .color(ACCENT),
+                                                    )
+                                                    .fill(ACCENT_TINT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        ACCENT_EDGE,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    ui.add_enabled(false, btn);
+                                                } else if is_installed {
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(i18n::t(
+                                                            lang,
+                                                            "themes.apply",
+                                                        ))
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(ACCENT_TINT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        ACCENT_EDGE,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    if ui
+                                                        .add(btn)
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        apply_local = Some((
+                                                            entry.id.clone(),
+                                                            entry.style.clone(),
+                                                            entry.display_name(lang).to_string(),
+                                                        ));
+                                                    }
+                                                } else {
+                                                    let lbl = if is_downloading {
+                                                        i18n::t(lang, "themes.downloading")
+                                                    } else {
+                                                        i18n::t(lang, "themes.download_apply")
+                                                    };
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(lbl)
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(ACCENT_TINT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        ACCENT_EDGE,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    if ui
+                                                        .add_enabled(!is_downloading, btn)
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        download_apply = Some((*entry).clone());
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                },
+                            );
+                        });
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        if let Some((id, style, name)) = apply_local {
+            self.config.active_theme_id = id;
+            self.config.theme_style = Some(style);
+            self.push_config(true);
+            self.theme_store.status_notice = Some((
+                i18n::t_args(lang, "themes.applied_notice", &[("name", &name)]),
+                true,
+            ));
+        }
+        if let Some(entry) = download_apply {
+            self.theme_store
+                .download_and_install(entry, raw_base.to_string());
+        }
+        if let Some((id, name)) = uninstall_theme {
+            match self.theme_store.uninstall_theme(&id) {
+                Ok(()) => {
+                    if self.config.active_theme_id == id {
+                        self.config.active_theme_id = "tech-noir".to_string();
+                        self.config.theme_style = Some(ThemeStyle::tech_noir());
+                        self.push_config(true);
+                    }
+                    self.theme_store.status_notice = Some((
+                        i18n::t_args(lang, "themes.removed_notice", &[("name", &name)]),
+                        true,
+                    ));
+                }
+                Err(err) => {
+                    self.theme_store.status_notice = Some((err.to_string(), false));
+                }
+            }
+        }
+    }
+
     fn render_settings_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -4738,6 +5324,17 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                 painter.rect_stroke(r, 0.5, s);
             }
         }
+        NavIcon::Themes => {
+            // Precision color-swatch / palette emblem
+            let card = egui::Rect::from_center_size(c, egui::vec2(12.0, 11.0));
+            painter.rect_stroke(card, 2.0, s);
+            painter.circle_filled(c + egui::vec2(-2.8, -1.8), 1.4, color);
+            painter.circle_filled(c + egui::vec2(2.8, -1.8), 1.4, color);
+            painter.line_segment(
+                [c + egui::vec2(-3.6, 2.4), c + egui::vec2(3.6, 2.4)],
+                s,
+            );
+        }
         NavIcon::Settings => {
             for (dy, knob_x) in [(-4.0, -2.0), (0.0, 2.5), (4.0, -1.0)] {
                 painter.line_segment(
@@ -5017,6 +5614,71 @@ fn draw_plugin_icon(
         ),
     );
     resp
+}
+
+fn draw_theme_mini_preview(p: &egui::Painter, rect: egui::Rect, style: &ThemeStyle) {
+    let void_c = egui::Color32::from_rgb(style.void_bg[0], style.void_bg[1], style.void_bg[2]);
+    let panel_c = egui::Color32::from_rgb(style.panel_bg[0], style.panel_bg[1], style.panel_bg[2]);
+    let grid_c = egui::Color32::from_rgb(style.grid_line[0], style.grid_line[1], style.grid_line[2]);
+    let txt_c = egui::Color32::from_rgb(
+        style.text_primary[0],
+        style.text_primary[1],
+        style.text_primary[2],
+    );
+    let acc_c = egui::Color32::from_rgb(style.accent[0], style.accent[1], style.accent[2]);
+    let off_c = egui::Color32::from_rgb(style.seg_off[0], style.seg_off[1], style.seg_off[2]);
+
+    p.rect_filled(rect, egui::Rounding::same(3.0), void_c);
+    let inner = rect.shrink(6.0);
+    let gap = (style.cell_gap * 0.6).clamp(0.0, 5.0);
+    let rad = egui::Rounding::same((style.corner_radius * 0.5).clamp(0.0, 6.0));
+    let half_w = (inner.width() - gap) * 0.5;
+
+    let left_box = egui::Rect::from_min_size(inner.min, egui::vec2(half_w, inner.height()));
+    let right_box = egui::Rect::from_min_size(
+        egui::pos2(inner.left() + half_w + gap, inner.top()),
+        egui::vec2(half_w, inner.height()),
+    );
+
+    for b in [left_box, right_box] {
+        p.rect(b, rad, panel_c, egui::Stroke::new(1.0_f32, grid_c));
+        if style.frame_style == FrameStyle::BrutalistRule {
+            p.rect_filled(
+                egui::Rect::from_min_size(b.min, egui::vec2(b.width(), 2.5)),
+                0.0,
+                egui::Color32::from_rgb(style.tick_mark[0], style.tick_mark[1], style.tick_mark[2]),
+            );
+        }
+    }
+
+    p.text(
+        left_box.center() + egui::vec2(-8.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        "14:28",
+        egui::FontId::monospace((inner.height() * 0.28).clamp(16.0, 26.0)),
+        txt_c,
+    );
+    p.text(
+        left_box.center() + egui::vec2(38.0, 2.0),
+        egui::Align2::LEFT_CENTER,
+        ":05",
+        egui::FontId::monospace(11.0),
+        acc_c,
+    );
+
+    for (idx, frac) in [(0, 0.72_f32), (1, 0.45), (2, 0.60)] {
+        let by = right_box.top() + 18.0 + idx as f32 * ((right_box.height() - 32.0) / 3.0);
+        let bar_r = egui::Rect::from_min_size(
+            egui::pos2(right_box.left() + 12.0, by),
+            egui::vec2((right_box.width() - 24.0).max(20.0), 8.0),
+        );
+        p.rect_filled(bar_r, egui::Rounding::same(1.5), off_c);
+        p.rect_filled(
+            egui::Rect::from_min_size(bar_r.min, egui::vec2(bar_r.width() * frac, bar_r.height())),
+            egui::Rounding::same(1.5),
+            acc_c,
+        );
+    }
 }
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
