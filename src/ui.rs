@@ -4,10 +4,14 @@ use crate::device::ConnectionStatus;
 use crate::editor::{self, ResizeEdge};
 use crate::i18n::{self, Language};
 use crate::plugins::bambulab::BambuState;
+use crate::plugins::registry::{
+    open_folder_in_os, plugin_install_dir, PluginEntry, PluginLibraryStore,
+};
 use crate::plugins::weather::WeatherState;
 use crate::plugins::wow::{format_gold, WowState};
 use eframe::egui;
 use image::RgbaImage;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,14 +43,57 @@ const STATUS_RED: egui::Color32 = egui::Color32::from_rgb(240, 72, 72);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Display,
-    Widgets,
+    Library,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryFilter {
+    All,
+    Installed,
+    Hardware,
+    Gaming,
+    Core,
+    Media,
+}
+
+impl LibraryFilter {
+    const ALL: [LibraryFilter; 6] = [
+        LibraryFilter::All,
+        LibraryFilter::Installed,
+        LibraryFilter::Hardware,
+        LibraryFilter::Gaming,
+        LibraryFilter::Core,
+        LibraryFilter::Media,
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            LibraryFilter::All => "library.filter_all",
+            LibraryFilter::Installed => "library.filter_installed",
+            LibraryFilter::Hardware => "library.filter_hardware",
+            LibraryFilter::Gaming => "library.filter_gaming",
+            LibraryFilter::Core => "library.filter_core",
+            LibraryFilter::Media => "library.filter_media",
+        }
+    }
+
+    fn matches(self, entry: &PluginEntry, installed: bool) -> bool {
+        match self {
+            LibraryFilter::All => true,
+            LibraryFilter::Installed => installed,
+            LibraryFilter::Hardware => entry.category.eq_ignore_ascii_case("hardware"),
+            LibraryFilter::Gaming => entry.category.eq_ignore_ascii_case("gaming"),
+            LibraryFilter::Core => entry.category.eq_ignore_ascii_case("core"),
+            LibraryFilter::Media => entry.category.eq_ignore_ascii_case("media"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum NavIcon {
     Display,
-    Widgets,
+    Library,
     Settings,
     TrayHide,
     Power,
@@ -163,6 +210,13 @@ pub struct MiraApp {
     undo_stack: Vec<Vec<WidgetInstance>>,
     last_preview_rect: Option<egui::Rect>,
     editor_notice: Option<(String, Instant)>,
+    // Widget Library state
+    library_store: PluginLibraryStore,
+    library_textures: HashMap<String, egui::TextureHandle>,
+    library_search: String,
+    library_filter: LibraryFilter,
+    selected_library_plugin: Option<String>,
+    selected_screenshot_idx: usize,
 }
 
 impl MiraApp {
@@ -179,6 +233,7 @@ impl MiraApp {
         carousel_skip: Arc<AtomicU64>,
         allow_exit: Arc<AtomicBool>,
         tray: Option<crate::tray::TrayHandle>,
+        rt_handle: tokio::runtime::Handle,
     ) -> Self {
         Self {
             active_tab: NavTab::Display,
@@ -203,6 +258,12 @@ impl MiraApp {
             undo_stack: Vec::new(),
             last_preview_rect: None,
             editor_notice: None,
+            library_store: PluginLibraryStore::new(rt_handle),
+            library_textures: HashMap::new(),
+            library_search: String::new(),
+            library_filter: LibraryFilter::All,
+            selected_library_plugin: None,
+            selected_screenshot_idx: 0,
         }
     }
 
@@ -425,6 +486,73 @@ impl eframe::App for MiraApp {
             }
         }
 
+        // Poll async Widget Library events (catalog fetch, image downloads, plugin installs)
+        let newly_installed = self.library_store.poll_events();
+        if !newly_installed.is_empty() {
+            let lang_now = self.lang();
+            let mut cfg_dirty = false;
+            for (plugin_id, widget_kind) in newly_installed {
+                match widget_kind {
+                    Some(WidgetKind::BambuLab) => {
+                        self.config.bambulab.enabled = true;
+                        cfg_dirty = true;
+                    }
+                    Some(WidgetKind::Wow) => {
+                        self.config.wow.enabled = true;
+                        cfg_dirty = true;
+                    }
+                    _ => {}
+                }
+                let display_name = self
+                    .library_store
+                    .registry
+                    .as_ref()
+                    .and_then(|r| r.plugins.iter().find(|p| p.id == plugin_id))
+                    .map(|p| p.display_name(lang_now).to_string())
+                    .unwrap_or(plugin_id);
+                self.library_store.status_notice = Some((
+                    i18n::t_args(lang_now, "library.installed_notice", &[("name", &display_name)]),
+                    true,
+                ));
+            }
+            if cfg_dirty {
+                self.push_config(true);
+            }
+        }
+
+        // Lazily upload newly decoded remote plugin icons & gallery screenshots to GPU textures
+        if !self.library_store.loaded_images.is_empty() {
+            let pending_urls: Vec<String> = self
+                .library_store
+                .loaded_images
+                .keys()
+                .filter(|u| !self.library_textures.contains_key(*u))
+                .cloned()
+                .collect();
+            for url in pending_urls {
+                if let Some(img) = self.library_store.loaded_images.remove(&url) {
+                    let size = [img.width() as usize, img.height() as usize];
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    let tex = ctx.load_texture(
+                        format!("lib_img_{url}"),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.library_textures.insert(url, tex);
+                }
+            }
+        }
+
+        // Escape inside Widget Library detail view returns to the browse grid
+        if self.active_tab == NavTab::Library
+            && self.selected_library_plugin.is_some()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.selected_library_plugin = None;
+            self.selected_screenshot_idx = 0;
+        }
+
         // Editor keyboard shortcuts when not typing in a text field
         if self.active_tab == NavTab::Display && !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -602,8 +730,8 @@ impl eframe::App for MiraApp {
                 nav_item(
                     ui,
                     &mut self.active_tab,
-                    NavTab::Widgets,
-                    NavIcon::Widgets,
+                    NavTab::Library,
+                    NavIcon::Library,
                     &i18n::t(lang, "nav.widgets"),
                 );
                 nav_item(
@@ -694,7 +822,7 @@ impl eframe::App for MiraApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_tab {
                         NavTab::Display => self.render_display_tab(ctx, ui, live_page_id),
-                        NavTab::Widgets => self.render_widgets_tab(ui, &weather_state),
+                        NavTab::Library => self.render_library_tab(ui, &weather_state),
                         NavTab::Settings => {
                             self.render_settings_tab(ui, &bambu_state, &wow_state)
                         }
@@ -2147,114 +2275,959 @@ impl MiraApp {
         }
     }
 
-    fn render_widgets_tab(&mut self, ui: &mut egui::Ui, weather_state: &WeatherState) {
+    fn render_library_tab(&mut self, ui: &mut egui::Ui, weather_state: &WeatherState) {
+        if let Some(selected_id) = self.selected_library_plugin.clone() {
+            self.render_library_detail(ui, &selected_id, weather_state);
+        } else {
+            self.render_library_browse(ui);
+        }
+    }
+
+    fn render_library_browse(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
-        page_header(
-            ui,
-            &i18n::t(lang, "widgets.title"),
-            &i18n::t(lang, "widgets.subtitle"),
-        );
-        ui.add_space(16.0);
 
-        let mut changed = false;
-        let mut immediate = false;
+        // Header + Refresh action
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                page_header(
+                    ui,
+                    &i18n::t(lang, "library.title"),
+                    &i18n::t(lang, "library.subtitle"),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let refresh_lbl = if self.library_store.loading_catalog {
+                    i18n::t(lang, "library.syncing")
+                } else {
+                    i18n::t(lang, "library.refresh")
+                };
+                if ui
+                    .add_enabled(
+                        !self.library_store.loading_catalog,
+                        egui::Button::new(
+                            egui::RichText::new(refresh_lbl)
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        ),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.library_store.refresh_catalog();
+                }
+            });
+        });
 
+        ui.add_space(14.0);
+
+        // Search + Category filter toolbar
         surface_panel(ui, |ui| {
-            if setting_toggle_row(
-                ui,
-                &i18n::t(lang, "widgets.clock_title"),
-                &i18n::t(lang, "widgets.clock_desc"),
-                &mut self.config.widgets.clock,
-            ) {
-                changed = true;
-                immediate = true;
-            }
+            ui.horizontal(|ui| {
+                let search_w = (ui.available_width() - 36.0).clamp(180.0, 380.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.library_search)
+                        .desired_width(search_w)
+                        .hint_text(i18n::t(lang, "library.search_hint")),
+                );
+                if !self.library_search.is_empty()
+                    && ui
+                        .small_button("×")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    self.library_search.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "library.repo_label"))
+                            .size(11.0)
+                            .monospace()
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
 
-            ui.add_space(6.0);
-            hairline_divider(ui);
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for filter in LibraryFilter::ALL {
+                    let active = self.library_filter == filter;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(i18n::t(lang, filter.label_key()))
+                            .size(12.0)
+                            .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                    )
+                    .fill(if active { ACCENT_TINT } else { BG_ELEVATED })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if active { ACCENT_EDGE } else { BORDER_HAIRLINE },
+                    ))
+                    .rounding(egui::Rounding::same(3.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.library_filter = filter;
+                    }
+                }
+            });
+        });
 
-            if setting_toggle_row(
-                ui,
-                &i18n::t(lang, "widgets.weather_title"),
-                &i18n::t(lang, "widgets.weather_desc"),
-                &mut self.config.widgets.weather,
-            ) {
-                changed = true;
-                immediate = true;
-            }
-            if self.config.widgets.weather {
-                ui.add_space(6.0);
+        // Status / offline notices
+        if let Some((msg, ok)) = &self.library_store.status_notice {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(12.0)
+                    .monospace()
+                    .color(if *ok { ACCENT } else { STATUS_RED }),
+            );
+        }
+
+        if let Some(err) = &self.library_store.catalog_error {
+            ui.add_space(10.0);
+            let msg = if self.library_store.registry.is_some() {
+                i18n::t_args(lang, "library.cached_notice", &[("error", err)])
+            } else {
+                i18n::t_args(lang, "library.offline_error", &[("error", err)])
+            };
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(12.0)
+                    .color(STATUS_AMBER),
+            );
+        }
+
+        ui.add_space(14.0);
+
+        let Some(registry) = self.library_store.registry.clone() else {
+            surface_panel(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(i18n::t(lang, "widgets.city_label"))
-                            .size(12.5)
+                        egui::RichText::new(i18n::t(lang, "library.loading_catalog"))
+                            .size(13.0)
                             .color(TEXT_SECONDARY),
                     );
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.config.weather.city)
-                                .desired_width(220.0)
-                                .hint_text(i18n::t(lang, "widgets.city_hint")),
-                        )
-                        .changed();
-                    if let Some(temp) = weather_state.temperature_c {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}: {:.1}°C ({})",
-                                weather_state.city,
-                                temp,
-                                weather_state.condition_label(lang)
-                            ))
-                            .size(12.0)
-                            .monospace()
-                            .color(ACCENT),
-                        );
-                    } else if let Some(err) = &weather_state.last_error {
+                });
+            });
+            return;
+        };
+
+        let raw_base = registry.raw_base_url.clone();
+        let filtered: Vec<PluginEntry> = registry
+            .plugins
+            .into_iter()
+            .filter(|entry| {
+                let installed =
+                    entry.is_installed(&self.library_store.installed_ids, &self.config);
+                self.library_filter.matches(entry, installed)
+                    && entry.matches_query(&self.library_search, lang)
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            surface_panel(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "library.empty_search"))
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .button(i18n::t(lang, "library.reset_filters"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.library_search.clear();
+                        self.library_filter = LibraryFilter::All;
+                    }
+                    ui.add_space(12.0);
+                });
+            });
+            return;
+        }
+
+        // Request icons for visible cards asynchronously
+        for entry in &filtered {
+            if !entry.icon.is_empty() {
+                let icon_url = entry.resolve_asset_url(&raw_base, &entry.icon);
+                self.library_store.ensure_image_requested(&icon_url);
+            }
+        }
+
+        // Responsive 2-column grid of plugin cards
+        let avail_w = ui.available_width();
+        let cols = if avail_w >= 680.0 { 2 } else { 1 };
+        let gap = 12.0;
+        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(260.0);
+
+        let mut open_detail_id: Option<String> = None;
+        let mut install_entry: Option<PluginEntry> = None;
+        let mut add_kind: Option<WidgetKind> = None;
+
+        for row in filtered.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for entry in row {
+                    let installed =
+                        entry.is_installed(&self.library_store.installed_ids, &self.config);
+                    let installing = self.library_store.installing_ids.contains(&entry.id);
+                    let icon_url = entry.resolve_asset_url(&raw_base, &entry.icon);
+                    let icon_tex = self.library_textures.get(&icon_url).cloned();
+
+                    egui::Frame::none()
+                        .fill(BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(14.0))
+                        .show(ui, |ui| {
+                            ui.set_width((card_w - 28.0).max(200.0));
+                            ui.set_min_height(142.0);
+
+                            // Top row: Icon + Name/Meta + Status Badge
+                            ui.horizontal(|ui| {
+                                let icon_resp = draw_plugin_icon(ui, icon_tex.as_ref(), 46.0);
+                                if icon_resp.clicked() {
+                                    open_detail_id = Some(entry.id.clone());
+                                }
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        let name_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(entry.display_name(lang))
+                                                        .size(14.5)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if name_resp.clicked() {
+                                            open_detail_id = Some(entry.id.clone());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (col, txt) = if !entry.optional {
+                                                    (TEXT_SECONDARY, i18n::t(lang, "library.badge_builtin"))
+                                                } else if installed {
+                                                    (ACCENT, i18n::t(lang, "library.badge_installed"))
+                                                } else {
+                                                    (STATUS_AMBER, i18n::t(lang, "library.badge_available"))
+                                                };
+                                                status_badge(ui, col, &txt);
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(i18n::t_args(
+                                            lang,
+                                            "library.by_author",
+                                            &[
+                                                ("author", &entry.author),
+                                                ("version", &entry.version),
+                                            ],
+                                        ))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(entry.short_desc(lang))
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+
+                            ui.add_space(10.0);
+                            hairline_divider(ui);
+                            ui.add_space(8.0);
+
+                            // Bottom row: compact tags + Details + Install/Add button
+                            ui.horizontal(|ui| {
+                                for tag in entry.tags.iter().take(2) {
+                                    egui::Frame::none()
+                                        .fill(BG_ELEVATED)
+                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                                        .rounding(egui::Rounding::same(2.0))
+                                        .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(tag)
+                                                    .size(10.0)
+                                                    .monospace()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if entry.optional && !installed {
+                                            let lbl = if installing {
+                                                i18n::t(lang, "library.installing")
+                                            } else {
+                                                i18n::t(lang, "library.install")
+                                            };
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(lbl)
+                                                    .size(12.0)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .fill(ACCENT_TINT)
+                                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+                                            .rounding(egui::Rounding::same(3.0));
+                                            if ui
+                                                .add_enabled(!installing, btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                install_entry = Some(entry.clone());
+                                            }
+                                        } else if let Some(kind) = entry.widget_kind() {
+                                            if ui
+                                                .button(i18n::t(lang, "library.use_in_editor"))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                add_kind = Some(kind);
+                                            }
+                                        }
+
+                                        if ui
+                                            .button(i18n::t(lang, "library.details"))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            open_detail_id = Some(entry.id.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        if let Some(id) = open_detail_id {
+            self.selected_library_plugin = Some(id);
+            self.selected_screenshot_idx = 0;
+        }
+        if let Some(entry) = install_entry {
+            self.library_store.install_plugin(entry, raw_base);
+        }
+        if let Some(kind) = add_kind {
+            self.active_tab = NavTab::Display;
+            self.add_widget_at(kind, 0, 0);
+        }
+    }
+
+    fn render_library_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        plugin_id: &str,
+        weather_state: &WeatherState,
+    ) {
+        let lang = self.lang();
+        let Some(registry) = self.library_store.registry.clone() else {
+            self.selected_library_plugin = None;
+            return;
+        };
+        let Some(entry) = registry
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .cloned()
+        else {
+            self.selected_library_plugin = None;
+            return;
+        };
+
+        let raw_base = registry.raw_base_url.clone();
+        let installed = entry.is_installed(&self.library_store.installed_ids, &self.config);
+        let installing = self.library_store.installing_ids.contains(&entry.id);
+
+        // Request icon + all gallery screenshots asynchronously
+        let icon_url = entry.resolve_asset_url(&raw_base, &entry.icon);
+        self.library_store.ensure_image_requested(&icon_url);
+        for shot in &entry.screenshots {
+            let shot_url = entry.resolve_asset_url(&raw_base, &shot.path);
+            self.library_store.ensure_image_requested(&shot_url);
+        }
+
+        // Top back navigation strip
+        let mut go_back = false;
+        ui.horizontal(|ui| {
+            if ui
+                .button(i18n::t(lang, "library.back"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                go_back = true;
+            }
+            if let Some((msg, ok)) = &self.library_store.status_notice {
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(msg)
+                        .size(12.0)
+                        .monospace()
+                        .color(if *ok { ACCENT } else { STATUS_RED }),
+                );
+            }
+        });
+        if go_back {
+            self.selected_library_plugin = None;
+            self.selected_screenshot_idx = 0;
+            return;
+        }
+
+        ui.add_space(12.0);
+
+        // Hero Header Surface
+        let mut do_install = false;
+        let mut do_uninstall = false;
+        let mut do_open_folder = false;
+        let mut do_add_to_editor: Option<WidgetKind> = None;
+        let mut do_open_settings = false;
+
+        surface_panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                let icon_tex = self.library_textures.get(&icon_url);
+                draw_plugin_icon(ui, icon_tex, 64.0);
+                ui.add_space(12.0);
+
+                let right_actions_w = 240.0;
+                let info_w = (ui.available_width() - right_actions_w).max(220.0);
+                ui.allocate_ui(egui::vec2(info_w, 0.0), |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(entry.display_name(lang))
+                                    .size(20.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(8.0);
+                            let (col, txt) = if !entry.optional {
+                                (TEXT_SECONDARY, i18n::t(lang, "library.badge_builtin"))
+                            } else if installed {
+                                (ACCENT, i18n::t(lang, "library.badge_installed"))
+                            } else {
+                                (STATUS_AMBER, i18n::t(lang, "library.badge_available"))
+                            };
+                            status_badge(ui, col, &txt);
+                        });
                         ui.label(
                             egui::RichText::new(i18n::t_args(
                                 lang,
-                                "widgets.weather_error",
-                                &[("error", err)],
+                                "library.by_author",
+                                &[("author", &entry.author), ("version", &entry.version)],
                             ))
                             .size(11.5)
-                            .color(STATUS_AMBER),
+                            .monospace()
+                            .color(TEXT_MUTED),
                         );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(entry.short_desc(lang))
+                                    .size(12.5)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        if entry.optional {
+                            if !installed {
+                                let lbl = if installing {
+                                    i18n::t(lang, "library.installing")
+                                } else {
+                                    i18n::t(lang, "library.install")
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(lbl)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .min_size(egui::vec2(140.0, 32.0))
+                                .fill(ACCENT_TINT)
+                                .stroke(egui::Stroke::new(1.0_f32, ACCENT))
+                                .rounding(egui::Rounding::same(3.0));
+                                if ui
+                                    .add_enabled(!installing, btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    do_install = true;
+                                }
+                            } else {
+                                ui.horizontal(|ui| {
+                                    if let Some(kind) = entry.widget_kind() {
+                                        let add_btn = egui::Button::new(
+                                            egui::RichText::new(i18n::t(
+                                                lang,
+                                                "library.use_in_editor",
+                                            ))
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(ACCENT_TINT)
+                                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+                                        .rounding(egui::Rounding::same(3.0));
+                                        if ui
+                                            .add(add_btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            do_add_to_editor = Some(kind);
+                                        }
+                                    }
+                                    if ui
+                                        .button(i18n::t(lang, "library.configure"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        do_open_settings = true;
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if self.library_store.installed_ids.contains(&entry.id)
+                                        && ui
+                                            .button(i18n::t(lang, "library.open_folder"))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                    {
+                                        do_open_folder = true;
+                                    }
+                                    if ui
+                                        .button(
+                                            egui::RichText::new(i18n::t(lang, "library.uninstall"))
+                                                .color(STATUS_RED),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        do_uninstall = true;
+                                    }
+                                });
+                            }
+                        } else if let Some(kind) = entry.widget_kind() {
+                            let add_btn = egui::Button::new(
+                                egui::RichText::new(i18n::t(lang, "library.use_in_editor"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .min_size(egui::vec2(148.0, 32.0))
+                            .fill(ACCENT_TINT)
+                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_EDGE))
+                            .rounding(egui::Rounding::same(3.0));
+                            if ui
+                                .add(add_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                do_add_to_editor = Some(kind);
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        ui.add_space(16.0);
+
+        // Screenshot Gallery
+        if !entry.screenshots.is_empty() {
+            if self.selected_screenshot_idx >= entry.screenshots.len() {
+                self.selected_screenshot_idx = 0;
+            }
+            let total_shots = entry.screenshots.len();
+            let active_shot = &entry.screenshots[self.selected_screenshot_idx];
+            let active_url = entry.resolve_asset_url(&raw_base, &active_shot.path);
+
+            surface_panel(ui, |ui| {
+                ui.horizontal(|ui| {
+                    panel_heading(ui, &i18n::t(lang, "library.gallery_title"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cur_s = (self.selected_screenshot_idx + 1).to_string();
+                        let tot_s = total_shots.to_string();
+                        ui.label(
+                            egui::RichText::new(i18n::t_args(
+                                lang,
+                                "library.gallery_counter",
+                                &[("current", &cur_s), ("total", &tot_s)],
+                            ))
+                            .size(11.5)
+                            .monospace()
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+
+                // Framed active screenshot
+                let max_w = ui.available_width().min(860.0);
+                let frame_h = (max_w * (480.0 / 1280.0)).clamp(160.0, 340.0);
+                let shot_size = egui::vec2(max_w, frame_h);
+
+                egui::Frame::none()
+                    .fill(BG_INPUT)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_ACTIVE))
+                    .rounding(egui::Rounding::same(3.0))
+                    .inner_margin(egui::Margin::same(4.0))
+                    .show(ui, |ui| {
+                        if let Some(tex) = self.library_textures.get(&active_url) {
+                            let tex_sz = tex.size_vec2();
+                            let scale = (shot_size.x / tex_sz.x).min(shot_size.y / tex_sz.y);
+                            let draw_sz = tex_sz * scale;
+                            ui.centered_and_justified(|ui| {
+                                ui.add(
+                                    egui::Image::new((tex.id(), draw_sz))
+                                        .rounding(egui::Rounding::same(2.0)),
+                                );
+                            });
+                        } else {
+                            let (rect, _) =
+                                ui.allocate_exact_size(shot_size, egui::Sense::hover());
+                            let msg = if self.library_store.failed_images.contains(&active_url) {
+                                i18n::t(lang, "library.gallery_error")
+                            } else {
+                                i18n::t(lang, "library.gallery_loading")
+                            };
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                msg,
+                                egui::FontId::monospace(12.0),
+                                TEXT_MUTED,
+                            );
+                        }
+                    });
+
+                ui.add_space(8.0);
+
+                // Caption + Prev/Next controls
+                ui.horizontal(|ui| {
+                    if total_shots > 1
+                        && ui
+                            .button("‹")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.selected_screenshot_idx = if self.selected_screenshot_idx == 0 {
+                            total_shots - 1
+                        } else {
+                            self.selected_screenshot_idx - 1
+                        };
+                    }
+                    ui.label(
+                        egui::RichText::new(active_shot.caption_for(lang))
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    if total_shots > 1 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button("›")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.selected_screenshot_idx =
+                                    (self.selected_screenshot_idx + 1) % total_shots;
+                            }
+                        });
                     }
                 });
+
+                // Clickable thumbnail strip
+                if total_shots > 1 {
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                        for (idx, shot) in entry.screenshots.iter().enumerate() {
+                            let is_active = idx == self.selected_screenshot_idx;
+                            let thumb_url = entry.resolve_asset_url(&raw_base, &shot.path);
+                            let thumb_size = egui::vec2(148.0, 56.0);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(thumb_size, egui::Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                self.selected_screenshot_idx = idx;
+                            }
+                            let p = ui.painter();
+                            p.rect_filled(rect, egui::Rounding::same(3.0), BG_INPUT);
+                            if let Some(tex) = self.library_textures.get(&thumb_url) {
+                                p.image(
+                                    tex.id(),
+                                    rect.shrink(2.0),
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            p.rect_stroke(
+                                rect,
+                                egui::Rounding::same(3.0),
+                                egui::Stroke::new(
+                                    if is_active { 1.8_f32 } else { 1.0_f32 },
+                                    if is_active {
+                                        ACCENT
+                                    } else if resp.hovered() {
+                                        BORDER_ACTIVE
+                                    } else {
+                                        BORDER_HAIRLINE
+                                    },
+                                ),
+                            );
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(14.0);
+        }
+
+        // Full Description Surface
+        surface_panel(ui, |ui| {
+            panel_heading(ui, &i18n::t(lang, "library.description_title"));
+            ui.add_space(8.0);
+
+            for line in entry.full_desc(lang).lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    ui.add_space(6.0);
+                } else if let Some(bullet) = trimmed.strip_prefix("- ") {
+                    ui.horizontal_top(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            egui::Rect::from_center_size(
+                                dot_rect.center(),
+                                egui::vec2(4.0, 4.0),
+                            ),
+                            0.0,
+                            ACCENT,
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(bullet)
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .wrap(),
+                        );
+                    });
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(trimmed)
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                }
             }
 
-            ui.add_space(6.0);
-            hairline_divider(ui);
-            ui.add_space(6.0);
-
-            if setting_toggle_row(
-                ui,
-                &i18n::t(lang, "widgets.sysmon_title"),
-                &i18n::t(lang, "widgets.sysmon_desc"),
-                &mut self.config.widgets.sysmon,
-            ) {
-                changed = true;
-                immediate = true;
-            }
-
-            ui.add_space(6.0);
-            hairline_divider(ui);
-            ui.add_space(6.0);
-
-            if setting_toggle_row(
-                ui,
-                &i18n::t(lang, "widgets.media_title"),
-                &i18n::t(lang, "widgets.media_desc"),
-                &mut self.config.widgets.media,
-            ) {
-                changed = true;
-                immediate = true;
+            // Quick settings for built-in core widgets (e.g., Weather city + active toggle)
+            if !entry.optional {
+                let mut cfg_changed = false;
+                let mut cfg_immediate = false;
+                match entry.widget_kind() {
+                    Some(WidgetKind::Clock) => {
+                        ui.add_space(10.0);
+                        hairline_divider(ui);
+                        ui.add_space(8.0);
+                        if setting_toggle_row(
+                            ui,
+                            &i18n::t(lang, "library.widget_enabled"),
+                            &i18n::t(lang, "library.widget_enabled_desc"),
+                            &mut self.config.widgets.clock,
+                        ) {
+                            cfg_changed = true;
+                            cfg_immediate = true;
+                        }
+                    }
+                    Some(WidgetKind::Weather) => {
+                        ui.add_space(10.0);
+                        hairline_divider(ui);
+                        ui.add_space(8.0);
+                        if setting_toggle_row(
+                            ui,
+                            &i18n::t(lang, "library.widget_enabled"),
+                            &i18n::t(lang, "library.widget_enabled_desc"),
+                            &mut self.config.widgets.weather,
+                        ) {
+                            cfg_changed = true;
+                            cfg_immediate = true;
+                        }
+                        if self.config.widgets.weather {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(i18n::t(lang, "widgets.city_label"))
+                                        .size(12.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.config.weather.city)
+                                            .desired_width(220.0)
+                                            .hint_text(i18n::t(lang, "widgets.city_hint")),
+                                    )
+                                    .changed()
+                                {
+                                    cfg_changed = true;
+                                }
+                                if let Some(temp) = weather_state.temperature_c {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}: {:.1}°C ({})",
+                                            weather_state.city,
+                                            temp,
+                                            weather_state.condition_label(lang)
+                                        ))
+                                        .size(12.0)
+                                        .monospace()
+                                        .color(ACCENT),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    Some(WidgetKind::Sysmon) => {
+                        ui.add_space(10.0);
+                        hairline_divider(ui);
+                        ui.add_space(8.0);
+                        if setting_toggle_row(
+                            ui,
+                            &i18n::t(lang, "library.widget_enabled"),
+                            &i18n::t(lang, "library.widget_enabled_desc"),
+                            &mut self.config.widgets.sysmon,
+                        ) {
+                            cfg_changed = true;
+                            cfg_immediate = true;
+                        }
+                    }
+                    Some(WidgetKind::Media) => {
+                        ui.add_space(10.0);
+                        hairline_divider(ui);
+                        ui.add_space(8.0);
+                        if setting_toggle_row(
+                            ui,
+                            &i18n::t(lang, "library.widget_enabled"),
+                            &i18n::t(lang, "library.widget_enabled_desc"),
+                            &mut self.config.widgets.media,
+                        ) {
+                            cfg_changed = true;
+                            cfg_immediate = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if cfg_changed {
+                    self.push_config(cfg_immediate);
+                }
             }
         });
 
-        if changed {
-            self.push_config(immediate);
+        // Included Package Files section (especially helpful for WoW MiraD69Bridge addon!)
+        if !entry.files.is_empty() {
+            ui.add_space(14.0);
+            surface_panel(ui, |ui| {
+                panel_heading(ui, &i18n::t(lang, "library.files_title"));
+                ui.add_space(6.0);
+                if self.library_store.installed_ids.contains(&entry.id) {
+                    if let Ok(dir) = plugin_install_dir(&entry.id) {
+                        let dir_str = dir.display().to_string();
+                        ui.label(
+                            egui::RichText::new(i18n::t_args(
+                                lang,
+                                "library.local_path",
+                                &[("path", &dir_str)],
+                            ))
+                            .size(11.0)
+                            .monospace()
+                            .color(ACCENT),
+                        );
+                        ui.add_space(6.0);
+                    }
+                }
+                for f in &entry.files {
+                    ui.label(
+                        egui::RichText::new(format!("  {}", f.target))
+                            .size(11.5)
+                            .monospace()
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+            });
+        }
+
+        // Handle deferred actions cleanly
+        if do_install {
+            self.library_store.install_plugin(entry.clone(), raw_base);
+        }
+        if do_uninstall {
+            let name = entry.display_name(lang).to_string();
+            match self.library_store.uninstall_plugin(&entry.id) {
+                Ok(()) => {
+                    match entry.widget_kind() {
+                        Some(WidgetKind::BambuLab) => {
+                            self.config.bambulab.enabled = false;
+                            self.push_config(true);
+                        }
+                        Some(WidgetKind::Wow) => {
+                            self.config.wow.enabled = false;
+                            self.push_config(true);
+                        }
+                        _ => {}
+                    }
+                    self.library_store.status_notice = Some((
+                        i18n::t_args(lang, "library.uninstalled_notice", &[("name", &name)]),
+                        true,
+                    ));
+                }
+                Err(err) => {
+                    self.library_store.status_notice = Some((err.to_string(), false));
+                }
+            }
+        }
+        if do_open_folder {
+            if let Ok(dir) = plugin_install_dir(&entry.id) {
+                if let Err(err) = open_folder_in_os(&dir) {
+                    self.library_store.status_notice = Some((err.to_string(), false));
+                }
+            }
+        }
+        if let Some(kind) = do_add_to_editor {
+            self.active_tab = NavTab::Display;
+            self.add_widget_at(kind, 0, 0);
+        }
+        if do_open_settings {
+            self.active_tab = NavTab::Settings;
         }
     }
 
@@ -3096,7 +4069,7 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                 s,
             );
         }
-        NavIcon::Widgets => {
+        NavIcon::Library => {
             for (dx, dy) in [(-3.2, -3.2), (3.2, -3.2), (-3.2, 3.2), (3.2, 3.2)] {
                 let r = egui::Rect::from_center_size(c + egui::vec2(dx, dy), egui::vec2(4.4, 4.4));
                 painter.rect_stroke(r, 0.5, s);
@@ -3374,6 +4347,45 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     }
 
     response
+}
+
+fn draw_plugin_icon(
+    ui: &mut egui::Ui,
+    tex: Option<&egui::TextureHandle>,
+    size: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    p.rect_filled(rect, egui::Rounding::same(6.0), BG_INPUT);
+    if let Some(t) = tex {
+        p.image(
+            t.id(),
+            rect.shrink(1.0),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        let inner = rect.shrink(size * 0.28);
+        p.rect_stroke(
+            inner,
+            egui::Rounding::same(2.0),
+            egui::Stroke::new(1.2_f32, BORDER_ACTIVE),
+        );
+    }
+    p.rect_stroke(
+        rect,
+        egui::Rounding::same(6.0),
+        egui::Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                ACCENT_EDGE
+            } else {
+                BORDER_HAIRLINE
+            },
+        ),
+    );
+    resp
 }
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {

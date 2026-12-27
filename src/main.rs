@@ -220,6 +220,7 @@ fn main() -> Result<()> {
     let allow_exit = Arc::new(AtomicBool::new(false));
     let allow_exit_ui = Arc::clone(&allow_exit);
     let carousel_skip_ui = Arc::clone(&carousel_skip);
+    let rt_handle = rt.handle().clone();
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -264,6 +265,7 @@ fn main() -> Result<()> {
                 carousel_skip,
                 allow_exit_ui,
                 tray_handle,
+                rt_handle,
             )))
         }),
     )
