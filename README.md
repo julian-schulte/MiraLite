@@ -108,9 +108,10 @@ Profiles, per-profile settings/dashboards, and downloaded plugin packages auto-s
 
 ---
 
-## Hardware Protocol
+## Hardware Protocol & Contributing
 
-The reverse-engineered USB-HID command set (`CRT\0\0DIS`, `LIG`, `CONNECT`, `DRA`, `STP`, etc.) and 4:2:0 JPEG requirements are documented in [PROTOCOL.md](PROTOCOL.md).
+- The reverse-engineered USB-HID command set (`CRT\0\0DIS`, `LIG`, `CONNECT`, `DRA`, `STP`, etc.) and 4:2:0 JPEG requirements are documented in [PROTOCOL.md](PROTOCOL.md).
+- Collaboration rules, branching workflow, privacy guidelines, and AI-agent rules are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
