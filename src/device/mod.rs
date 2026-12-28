@@ -1,9 +1,17 @@
+pub mod display;
 pub mod protocol;
+pub mod turing;
+pub mod web;
 
+use crate::config::AppConfig;
+use crate::renderer::DashboardRenderer;
 use anyhow::{Context, Result};
+use display::{DisplayBackend, DisplayModel};
 use hidapi::{HidApi, HidDevice};
+use image::RgbaImage;
 use protocol::{DEFAULT_PID, DEFAULT_VID, USAGE_PAGE_VENDOR};
 use std::time::{Duration, Instant};
+use turing::TuringSerialDevice;
 
 #[derive(Debug, Clone)]
 pub struct DeviceSummary {
@@ -201,5 +209,53 @@ impl D69Device {
             packets.push(protocol::build_commit());
         }
         self.write_packets(&packets)
+    }
+}
+
+impl DisplayBackend for D69Device {
+    fn summary(&self) -> &DeviceSummary {
+        &self.summary
+    }
+
+    fn wake(&mut self) -> Result<()> {
+        D69Device::wake(self)
+    }
+
+    fn sleep(&mut self) -> Result<()> {
+        D69Device::sleep(self)
+    }
+
+    fn set_brightness(&mut self, pct: u8) -> Result<()> {
+        D69Device::set_brightness(self, pct)
+    }
+
+    fn heartbeat_if_due(&mut self) -> Result<()> {
+        D69Device::heartbeat_if_due(self)
+    }
+
+    fn send_frame(
+        &mut self,
+        canvas: &RgbaImage,
+        cfg: &AppConfig,
+        renderer: &DashboardRenderer,
+    ) -> Result<()> {
+        let (jpeg, w, h) = renderer.encode_for_hardware(canvas, cfg)?;
+        self.send_jpeg_frame(&jpeg, w, h)
+    }
+}
+
+/// Open the hardware display backend matching `cfg.device.model`.
+/// Returns `Ok(None)` for virtual/network targets (`MonitorWindow`, `WebDisplay`).
+pub fn open_hardware_backend(cfg: &AppConfig) -> Result<Option<Box<dyn DisplayBackend>>> {
+    match cfg.device.model {
+        DisplayModel::MiraboxD69 => {
+            let dev = D69Device::open(cfg.device.vid, cfg.device.pid)?;
+            Ok(Some(Box::new(dev)))
+        }
+        DisplayModel::Turing35 | DisplayModel::Turing88 => {
+            let dev = TuringSerialDevice::open(cfg.device.model, &cfg.device.serial_port)?;
+            Ok(Some(Box::new(dev)))
+        }
+        DisplayModel::MonitorWindow | DisplayModel::WebDisplay => Ok(None),
     }
 }

@@ -107,6 +107,10 @@ impl BackgroundSource {
         }
         Some(&self.frames[self.frame_index].0)
     }
+
+    pub fn current_frame_index(&self) -> usize {
+        self.frame_index
+    }
 }
 
 /// Caches decoded static images and animated GIF frames for placed Image widgets.
@@ -123,7 +127,7 @@ impl WidgetImageStore {
         height: u32,
         contain: bool,
         used_keys: &mut HashSet<(PathBuf, u32, u32, bool)>,
-    ) -> Option<RgbaImage> {
+    ) -> Option<(RgbaImage, usize)> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -131,7 +135,8 @@ impl WidgetImageStore {
         used_keys.insert(key.clone());
         let src = self.entries.entry(key).or_default();
         src.ensure_loaded_with_fit(Some(path), width, height, contain);
-        src.current_frame().cloned()
+        let frame = src.current_frame()?.clone();
+        Some((frame, src.current_frame_index()))
     }
 
     pub fn retain_only(&mut self, used_keys: &HashSet<(PathBuf, u32, u32, bool)>) {

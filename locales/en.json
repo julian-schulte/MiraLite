@@ -1,9 +1,9 @@
 {
   "app": {
-    "subtitle": "D69 Controller",
+    "subtitle": "Desk Display Controller",
     "status": {
       "connected": "Connected • {{frames}} frames",
-      "preview_mode": "Preview mode (no D69)",
+      "preview_mode": "Preview mode (no display)",
       "demo_badge": "DEMO DATA"
     },
     "save": {
@@ -46,7 +46,7 @@
   },
   "display": {
     "title": "Display & Live Preview",
-    "subtitle": "1:1 preview of the D69 panel with carousel and background.",
+    "subtitle": "1:1 live preview of your active display with carousel and background.",
     "live_badge": "LIVE: {{view}}",
     "next_dashboard": "Next view →",
     "initializing": "Initializing preview…",
@@ -61,8 +61,8 @@
     "wake_toggle": "Display awake",
     "wake_desc": "Turn panel backlight on or off",
     "orientation": "Orientation",
-    "landscape": "Landscape (1280×480)",
-    "portrait": "Portrait (480×1280)",
+    "landscape": "Landscape",
+    "portrait": "Portrait",
     "brightness": "Brightness %",
     "fps": "FPS",
     "jpeg_quality": "JPEG quality",
@@ -91,7 +91,7 @@
     "subtitle": "Startup, tray behavior, language and optional plugins.",
     "app_card": "App & Startup",
     "language_title": "Language",
-    "language_desc": "Applies to both the desktop UI and the D69 display",
+    "language_desc": "Applies to both the desktop UI and the display output",
     "autostart_title": "Start at login",
     "autostart_desc": "Launch MiraLite automatically when signing in",
     "start_minimized_title": "Start minimized in tray",
@@ -128,8 +128,8 @@
     "wow_browse": "Browse…",
     "wow_summary": "Status: {{source}} | Gold: {{gold}} | Free bags: {{free}}/{{total}}",
     "hardware_card": "Hardware & Config",
-    "rotate_title": "Rotate landscape 90° for 480×1280 panel",
-    "rotate_desc": "Match landscape dashboards to the native D69 panel orientation",
+    "rotate_title": "Rotate landscape 90° for native portrait panels",
+    "rotate_desc": "Match landscape dashboards to native portrait hardware panels (D69, Turing 8.8\")",
     "config_file_title": "Config file (auto-save enabled)"
   },
   "canvas": {
@@ -335,7 +335,7 @@
   },
   "themes": {
     "title": "Themes",
-    "subtitle": "Change the visual style of your D69 widgets — layout and data stay identical.",
+    "subtitle": "Change the visual style of your display widgets — layout and data stay identical.",
     "filter_all": "All",
     "filter_dark": "Dark",
     "filter_light": "Light",
@@ -362,5 +362,40 @@
     "bar_segmented": "Segmented",
     "bar_smooth": "Smooth Bars",
     "bar_thin_rail": "Thin Rails"
+  },
+  "displays": {
+    "target_label": "Target Display",
+    "model_d69": "Mirabox D69 / D69SE",
+    "model_turing35": "Turing Smart Screen 3.5\"",
+    "model_turing88": "Turing Smart Screen 8.8\"",
+    "model_monitor": "HDMI / Secondary Monitor",
+    "model_web": "Browser / Tablet (Web Stream)",
+    "desc_d69": "1280×480 USB-HID desk bar (driverless native protocol).",
+    "desc_turing35": "480×320 USB-Serial RGB565 mini display (Rev A / CH340).",
+    "desc_turing88": "1920×480 USB-Serial IPS ultrawide bar (Rev B).",
+    "desc_monitor": "Borderless output window for any HDMI mini-screen or secondary monitor.",
+    "desc_web": "Local MJPEG live stream — open fullscreen on any iPad, tablet, phone or browser.",
+    "resolution_preset": "Resolution",
+    "serial_port": "Serial Port",
+    "serial_auto": "Auto-detect (Turing / CH340)",
+    "serial_refresh": "Scan Ports",
+    "serial_none": "No serial ports detected",
+    "monitor_open": "Open Display Window",
+    "monitor_close": "Close Display Window",
+    "monitor_fullscreen": "Borderless Fullscreen",
+    "monitor_fullscreen_desc": "Fill the monitor where the display window is placed",
+    "monitor_topmost": "Always on Top",
+    "monitor_topmost_desc": "Keep the display window above other windows",
+    "monitor_pos": "Window position (X / Y)",
+    "monitor_hint": "Tip: Drag inside the window to move it to your HDMI display · Double-click fullscreen · Esc closes.",
+    "monitor_active_badge": "WINDOW ACTIVE",
+    "web_port": "Port",
+    "web_allow_lan": "Allow LAN access (Tablets / Phones)",
+    "web_allow_lan_desc": "Listen on your local Wi-Fi instead of localhost only",
+    "web_copy_url": "Copy URL",
+    "web_copied": "Copied URL to clipboard",
+    "web_open_browser": "Open in Browser",
+    "web_status_live": "WEB LIVE  ·  {{viewers}} viewer(s)",
+    "web_status_starting": "STARTING SERVER…"
   }
 }

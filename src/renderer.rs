@@ -11,12 +11,47 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::{Context, Result};
 use image::{DynamicImage, RgbaImage};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
     RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
+
+thread_local! {
+    static RENDER_DPI: Cell<f32> = const { Cell::new(1.0) };
+}
+
+fn current_dpi() -> f32 {
+    RENDER_DPI.with(|c| c.get())
+}
+
+fn render_transform() -> Transform {
+    let d = current_dpi();
+    if (d - 1.0).abs() < 0.001 {
+        Transform::identity()
+    } else {
+        Transform::from_scale(d, d)
+    }
+}
+
+fn resolution_dpi(w: u32, h: u32) -> f32 {
+    ((w.max(h) as f32 / 1280.0).min(w.min(h) as f32 / 720.0)).clamp(1.0, 3.0)
+}
+
+struct DpiGuard(f32);
+impl DpiGuard {
+    fn set(dpi: f32) -> Self {
+        let prev = RENDER_DPI.with(|c| c.replace(dpi));
+        Self(prev)
+    }
+}
+impl Drop for DpiGuard {
+    fn drop(&mut self) {
+        RENDER_DPI.with(|c| c.set(self.0));
+    }
+}
 
 const EMBEDDED_SANS: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk.ttf");
 const EMBEDDED_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf");
@@ -175,7 +210,7 @@ impl DashboardRenderer {
         theme: &ThemeStyle,
         anim_phase: f32,
     ) -> RgbaImage {
-        let (w, h) = cfg.device.orientation.canvas_size();
+        let (w, h) = cfg.device.canvas_size();
         let mut pixmap = Pixmap::new(w, h).expect("valid pixmap size");
 
         if let Some(bg) = bg_frame {
@@ -201,28 +236,37 @@ impl DashboardRenderer {
             fill_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, rgb_solid(theme.void_bg));
             if theme.frame_style == FrameStyle::RyzoneHex {
                 draw_ryzone_cd_backdrop(&mut pixmap, w as f32, h as f32);
-            } else if matches!(
+            }
+        }
+
+        let dpi = resolution_dpi(w, h);
+        let _dpi_guard = DpiGuard::set(dpi);
+        let lw = (w as f32 / dpi).round().max(1.0) as u32;
+        let lh = (h as f32 / dpi).round().max(1.0) as u32;
+
+        if bg_frame.is_none()
+            && matches!(
                 theme.frame_style,
                 FrameStyle::ReticleHairline | FrameStyle::BrutalistRule
-            ) {
-                draw_themed_frame(
-                    &mut pixmap,
-                    10.0,
-                    10.0,
-                    w as f32 - 20.0,
-                    h as f32 - 20.0,
-                    theme,
-                    false,
-                    anim_phase,
-                    0,
-                );
-            }
+            )
+        {
+            draw_themed_frame(
+                &mut pixmap,
+                10.0,
+                10.0,
+                lw as f32 - 20.0,
+                lh as f32 - 20.0,
+                theme,
+                false,
+                anim_phase,
+                0,
+            );
         }
 
         self.render_widget_list(
             &mut pixmap,
-            w,
-            h,
+            lw,
+            lh,
             cfg,
             snap,
             page.widgets_for(cfg.device.orientation),
@@ -233,7 +277,7 @@ impl DashboardRenderer {
 
         if let Some((idx, total)) = carousel_indicator {
             if total > 1 {
-                draw_carousel_ticks_themed(&mut pixmap, w as f32, h as f32, idx, total, theme);
+                draw_carousel_ticks_themed(&mut pixmap, lw as f32, lh as f32, idx, total, theme);
             }
         }
 
@@ -250,7 +294,7 @@ impl DashboardRenderer {
         carousel_indicator: Option<(usize, usize)>,
     ) -> RgbaImage {
         let theme = resolve_active_style(cfg);
-        let (w, h) = cfg.device.orientation.canvas_size();
+        let (w, h) = cfg.device.canvas_size();
         let mut pixmap = Pixmap::new(w, h).expect("valid pixmap size");
 
         // 1. Background: themed canvas or custom image/GIF with dim scrim
@@ -334,7 +378,7 @@ impl DashboardRenderer {
         theme: &ThemeStyle,
         anim_phase: f32,
     ) {
-        let m = if theme.frame_style == FrameStyle::MinimalFlat {
+        let m = if theme.frame_style == FrameStyle::MinimalFlat || w <= 600 || h <= 360 {
             4.0
         } else {
             10.0
@@ -432,10 +476,11 @@ impl DashboardRenderer {
         theme: &ThemeStyle,
     ) {
         if let Some(img) = frame {
-            let dst_x = (x.round() as i32) + 1;
-            let dst_y = (y.round() as i32) + 1;
-            let max_w = ((w.round() as i32) - 2).max(0);
-            let max_h = ((h.round() as i32) - 2).max(0);
+            let dpi = current_dpi();
+            let dst_x = ((x * dpi).round() as i32) + 1;
+            let dst_y = ((y * dpi).round() as i32) + 1;
+            let max_w = (((w * dpi).round() as i32) - 2).max(0);
+            let max_h = (((h * dpi).round() as i32) - 2).max(0);
             let pw = pixmap.width() as i32;
             let ph = pixmap.height() as i32;
             let data = pixmap.data_mut();
@@ -503,7 +548,7 @@ impl DashboardRenderer {
             paint.set_color(rgb_solid(theme.tick_mark));
             paint.anti_alias = true;
             let stroke = Stroke { width: 1.5, ..Default::default() };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&path, &paint, &stroke, render_transform(), None);
         }
 
         let label = if inst.image_path.is_some() {
@@ -539,14 +584,20 @@ impl DashboardRenderer {
         let lang = cfg.general.language;
         let ps = theme.padding_scale.clamp(0.42, 1.30);
         let fs = theme.font_scale.clamp(0.85, 1.35);
-        let base_pad = if w < 360.0 || h < 130.0 { 16.0 } else { 24.0 };
-        let pad = (base_pad * ps).max(8.0);
+        let base_pad = if w < 220.0 || h < 110.0 {
+            8.0
+        } else if w < 360.0 || h < 130.0 {
+            16.0
+        } else {
+            24.0
+        };
+        let pad = (base_pad * ps).max(6.0);
         let px = x + pad;
         let inner_w = (w - pad * 2.0).max(40.0);
         let clk_font = clock_font_for(theme);
         let body_font = primary_font_for(theme);
 
-        let show_hdr = h >= 140.0 && theme.frame_style != FrameStyle::MinimalFlat;
+        let show_hdr = h >= 140.0 && w >= 220.0 && theme.frame_style != FrameStyle::MinimalFlat;
         if show_hdr {
             draw_themed_indicator(pixmap, px, y + pad, theme.accent, theme);
             self.draw_text(
@@ -577,7 +628,7 @@ impl DashboardRenderer {
         let max_by_h = h * h_factor;
         let time_size = (max_by_w.min(max_by_h) * (if theme.frame_style == FrameStyle::MinimalFlat { 1.06 } else { 1.0 }))
             .min(max_by_w)
-            .clamp(32.0, 210.0);
+            .clamp(22.0, 210.0);
 
         let time_y = if theme.clock_font == ClockFont::RyzoneDisplay && h >= 150.0 {
             y + h * 0.56 + time_size * 0.14
@@ -791,10 +842,10 @@ impl DashboardRenderer {
         let lang = cfg.general.language;
         let ps = theme.padding_scale.clamp(0.42, 1.30);
         let fs = theme.font_scale.clamp(0.85, 1.35);
-        let pad = ((if w < 360.0 { 16.0 } else { 24.0 }) * ps).max(10.0);
+        let pad = ((if w < 220.0 { 8.0 } else if w < 360.0 { 16.0 } else { 24.0 }) * ps).max(6.0);
         let px = x + pad;
-        let bw = (w - pad * 2.0).max(80.0);
-        let segs = ((bw / 15.0) as usize).clamp(10, 36);
+        let bw = (w - pad * 2.0).max(50.0);
+        let segs = ((bw / 15.0) as usize).clamp(8, 36);
         let body_font = primary_font_for(theme);
         let val_font = value_font_for(theme);
 
@@ -820,8 +871,8 @@ impl DashboardRenderer {
         let usable_h = (h - (usable_top - y) - footer_h - trace_h).max(110.0);
         let row_step = usable_h / 3.0;
         let bar_h = (row_step * (if theme.body_bold { 0.30 } else { 0.28 })).clamp(10.0, 22.0);
-        let lbl_size = ((if w < 350.0 { 15.0 } else { 18.0 }) * fs).min(24.0);
-        let val_size = ((if w < 350.0 { 17.0 } else { 21.0 }) * fs).min(27.0);
+        let lbl_size = ((if w < 220.0 { 11.0 } else if w < 350.0 { 15.0 } else { 18.0 }) * fs).min(24.0);
+        let val_size = ((if w < 220.0 { 12.0 } else if w < 350.0 { 17.0 } else { 21.0 }) * fs).min(27.0);
 
         // Row 1: CPU
         let r1 = usable_top + (18.0 * fs).min(24.0);
@@ -1009,9 +1060,9 @@ impl DashboardRenderer {
         let lang = cfg.general.language;
         let ps = theme.padding_scale.clamp(0.42, 1.30);
         let fs = theme.font_scale.clamp(0.85, 1.35);
-        let pad = ((if w < 380.0 { 16.0 } else { 24.0 }) * ps).max(10.0);
+        let pad = ((if w < 220.0 { 8.0 } else if w < 380.0 { 16.0 } else { 24.0 }) * ps).max(6.0);
         let px = x + pad;
-        let bw = (w - pad * 2.0).max(80.0);
+        let bw = (w - pad * 2.0).max(50.0);
         let body_font = primary_font_for(theme);
         let val_font = value_font_for(theme);
         let header = if cfg.bambulab.printer_name.is_empty() {
@@ -1040,8 +1091,8 @@ impl DashboardRenderer {
         let st_font = if is_ryzone { FontKind::RyzoneDisplay } else { body_font };
         let pct_font = if is_ryzone { FontKind::RyzoneDisplay } else { val_font };
         let st_scale = if is_ryzone { 1.36 } else { 1.0 };
-        let st_size = ((h * 0.11).min(w * 0.08) * fs * st_scale).clamp(22.0, 62.0);
-        let pct_size = (st_size * 1.12).clamp(26.0, 68.0);
+        let st_size = ((h * 0.11).min(w * 0.10) * fs * st_scale).clamp(14.0, 62.0);
+        let pct_size = (st_size * 1.12).clamp(16.0, 68.0);
         let st_y = y + pad + (24.0 * ps).max(16.0) + st_size * (if is_ryzone { 0.80 } else { 1.0 });
         self.draw_text(pixmap, st_font, &b.status_label(lang).to_uppercase(), px, st_y, st_size, state_col);
         self.draw_text_right(pixmap, pct_font, &format!("{}%", b.mc_percent), px + bw, st_y + 2.0, pct_size, theme.text_primary);
@@ -2367,6 +2418,20 @@ impl DashboardRenderer {
         Ok((jpeg_bytes, w, h))
     }
 
+    /// Encode canvas directly as upright JPEG (no 90° hardware rotation) for Web / MJPEG streaming.
+    pub fn encode_jpeg_for_web(&self, canvas: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
+        let img = DynamicImage::ImageRgba8(canvas.clone());
+        let w = img.width() as u16;
+        let h = img.height() as u16;
+        let rgb = img.to_rgb8();
+        let mut jpeg_bytes = Vec::with_capacity(64 * 1024);
+        let mut enc = Encoder::new(&mut jpeg_bytes, quality.clamp(35, 95));
+        enc.set_sampling_factor(SamplingFactor::F_2_2);
+        enc.encode(rgb.as_raw(), w, h, ColorType::Rgb)
+            .context("Web JPEG encoding failed")?;
+        Ok(jpeg_bytes)
+    }
+
     fn font_for(&self, kind: FontKind) -> Option<&FontArc> {
         match kind {
             FontKind::Sans => self.sans.as_ref(),
@@ -2424,20 +2489,22 @@ impl DashboardRenderer {
         let Some(font) = self.font_for(kind) else {
             return;
         };
-        let scale = PxScale::from(size);
+        let dpi = current_dpi();
+        let scale = PxScale::from(size * dpi);
         let scaled = font.as_scaled(scale);
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
         let data = pixmap.data_mut();
 
-        let mut cursor_x = x;
+        let mut cursor_x = x * dpi;
+        let y_px = y_baseline * dpi;
         let mut prev_id = None;
         for ch in text.chars() {
             let gid = scaled.glyph_id(ch);
             if let Some(prev) = prev_id {
                 cursor_x += scaled.kern(prev, gid);
             }
-            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, y_baseline));
+            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, y_px));
             if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|gx, gy, coverage| {
@@ -2557,7 +2624,7 @@ fn draw_themed_panel_fill(
                     anti_alias: true,
                     ..Default::default()
                 };
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, render_transform(), None);
 
                 // Crisp static studio diagonal chrome specular sheen ribbon
                 let sweep = 0.44 + ((slot_idx as f32 * 0.19) % 0.36);
@@ -2577,7 +2644,7 @@ fn draw_themed_panel_fill(
                     Transform::identity(),
                 ) {
                     paint.shader = sheen;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, render_transform(), None);
                 }
             }
         }
@@ -2612,7 +2679,7 @@ fn draw_themed_panel_fill(
                     anti_alias: true,
                     ..Default::default()
                 };
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, render_transform(), None);
             }
         }
         return;
@@ -2624,7 +2691,7 @@ fn draw_themed_panel_fill(
             let mut paint = Paint::default();
             paint.set_color(col);
             paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, render_transform(), None);
         }
     } else {
         fill_rect(pixmap, x, y, w, h, col);
@@ -2668,7 +2735,7 @@ fn draw_themed_frame(
                 paint.set_color(rgb_solid(theme.grid_line));
                 paint.anti_alias = true;
                 let stroke = Stroke { width: 1.25, ..Default::default() };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&path, &paint, &stroke, render_transform(), None);
             }
         }
         FrameStyle::DoubleBezel => {
@@ -2703,7 +2770,7 @@ fn draw_themed_frame(
                 paint.set_color(Color::from_rgba8(255, 255, 255, 28));
                 paint.anti_alias = true;
                 let stroke = Stroke { width: 1.15, ..Default::default() };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&path, &paint, &stroke, render_transform(), None);
             }
             if is_widget && w > 64.0 {
                 let pad_r = theme.corner_radius.min(w * 0.25);
@@ -2735,7 +2802,7 @@ fn draw_themed_frame(
                             anti_alias: false,
                             ..Default::default()
                         };
-                        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                        pixmap.fill_rect(r, &paint, render_transform(), None);
                     }
                 }
             }
@@ -2763,7 +2830,7 @@ fn draw_themed_frame(
                     ..Default::default()
                 };
                 let stroke = Stroke { width: 1.5, ..Default::default() };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&path, &paint, &stroke, render_transform(), None);
             }
             // Crisp specular top inner rim highlight
             if is_widget && w > 40.0 {
@@ -2798,14 +2865,14 @@ fn draw_themed_indicator(pixmap: &mut Pixmap, x: f32, y: f32, color: [u8; 3], th
                     let mut hp = Paint::default();
                     hp.set_color(Color::from_rgba8(color[0], color[1], color[2], 54));
                     hp.anti_alias = true;
-                    pixmap.fill_path(&halo, &hp, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&halo, &hp, FillRule::Winding, render_transform(), None);
                 }
             }
             if let Some(path) = PathBuilder::from_circle(x + 4.0, y + 4.0, 4.0) {
                 let mut paint = Paint::default();
                 paint.set_color(col);
                 paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, render_transform(), None);
             }
         }
         IndicatorStyle::PillBar => {
@@ -2813,7 +2880,7 @@ fn draw_themed_indicator(pixmap: &mut Pixmap, x: f32, y: f32, color: [u8; 3], th
                 let mut paint = Paint::default();
                 paint.set_color(col);
                 paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, render_transform(), None);
             }
         }
     }
@@ -2837,7 +2904,7 @@ fn draw_ryzone_cd_backdrop(pixmap: &mut Pixmap, w: f32, h: f32) {
         ),
     ) {
         let paint = Paint { shader: grad, ..Default::default() };
-        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+        pixmap.fill_rect(r, &paint, render_transform(), None);
     }
 
     // 2. Subtle upper-right RYZONE Green light source + soft lower-left white ambient
@@ -2857,7 +2924,7 @@ fn draw_ryzone_cd_backdrop(pixmap: &mut Pixmap, w: f32, h: f32) {
         ),
     ) {
         let paint = Paint { shader: rg, ..Default::default() };
-        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+        pixmap.fill_rect(r, &paint, render_transform(), None);
     }
 
     // 3. Delicate Blueprint Technical Grid (24px subtle white + 120px faint RYZONE Green)
@@ -2893,7 +2960,7 @@ fn draw_ryzone_cd_backdrop(pixmap: &mut Pixmap, w: f32, h: f32) {
         ),
     ) {
         let paint = Paint { shader: vig, ..Default::default() };
-        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+        pixmap.fill_rect(r, &paint, render_transform(), None);
     }
 }
 
@@ -2930,7 +2997,7 @@ fn draw_themed_bar(
                 let mut paint = Paint::default();
                 paint.set_color(off_col);
                 paint.anti_alias = true;
-                pixmap.fill_path(&track, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&track, &paint, FillRule::Winding, render_transform(), None);
             }
             let fw = (w * f).max(if f > 0.01 { h } else { 0.0 }).min(w);
             if fw > 1.0 {
@@ -2938,7 +3005,7 @@ fn draw_themed_bar(
                     let mut paint = Paint::default();
                     paint.set_color(on_col);
                     paint.anti_alias = true;
-                    pixmap.fill_path(&fill, &paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&fill, &paint, FillRule::Winding, render_transform(), None);
                 }
             }
         }
@@ -3017,7 +3084,7 @@ fn draw_themed_cpu_trace(
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(theme.accent[0], theme.accent[1], theme.accent[2], 38));
         paint.anti_alias = true;
-        pixmap.fill_path(&fill_path, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(&fill_path, &paint, FillRule::Winding, render_transform(), None);
     }
 
     if let Some(line_path) = pb_line.finish() {
@@ -3025,7 +3092,7 @@ fn draw_themed_cpu_trace(
         paint.set_color(rgb_solid(theme.accent));
         paint.anti_alias = true;
         let stroke = Stroke { width: 2.0, ..Default::default() };
-        pixmap.stroke_path(&line_path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&line_path, &paint, &stroke, render_transform(), None);
     }
 }
 
@@ -3095,7 +3162,7 @@ fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) 
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = false;
-    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+    pixmap.fill_rect(rect, &paint, render_transform(), None);
 }
 
 fn draw_hline(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, color: Color) {
@@ -3155,7 +3222,7 @@ fn draw_media_glyph(
             let mut paint = Paint::default();
             paint.set_color(col);
             paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, render_transform(), None);
         }
     } else {
         let bar_w = (size * 0.28).max(3.0);
@@ -3232,7 +3299,7 @@ fn draw_cpu_trace(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, history: 
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(SIGNAL_MINT[0], SIGNAL_MINT[1], SIGNAL_MINT[2], 32));
         paint.anti_alias = true;
-        pixmap.fill_path(&fill_path, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(&fill_path, &paint, FillRule::Winding, render_transform(), None);
     }
 
     if let Some(line_path) = pb_line.finish() {
@@ -3243,7 +3310,7 @@ fn draw_cpu_trace(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, history: 
             width: 2.0,
             ..Default::default()
         };
-        pixmap.stroke_path(&line_path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&line_path, &paint, &stroke, render_transform(), None);
     }
 }
 

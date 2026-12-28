@@ -12,6 +12,8 @@ mod ui;
 
 use anyhow::Result;
 use config::{AppConfig, ImageFit, WidgetKind};
+use device::display::{DisplayBackend, DisplayModel, DisplayResolutionPreset};
+use device::web::WebServerStatus;
 use device::{ConnectionStatus, D69Device};
 use image::RgbaImage;
 use plugins::background::{BackgroundSource, WidgetImageStore};
@@ -74,6 +76,14 @@ fn main() -> Result<()> {
         return run_render_theme_previews(&config, out_dir);
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--render-display-previews") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Usage: miralite --render-display-previews <output-dir>"))?;
+        return run_render_display_previews(&config, out_dir);
+    }
+
     if args.iter().any(|a| a == "--probe-modes") {
         return run_probe_modes(&config);
     }
@@ -92,14 +102,25 @@ fn main() -> Result<()> {
         ..Default::default()
     });
     let (wow_tx, wow_rx) = watch::channel(WowState::default());
-    let preview: Arc<Mutex<Option<RgbaImage>>> = Arc::new(Mutex::new(None));
+    let preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>> = Arc::new(Mutex::new(None));
     let status: Arc<Mutex<ConnectionStatus>> = Arc::new(Mutex::new(ConnectionStatus::default()));
+    let web_status: Arc<Mutex<WebServerStatus>> = Arc::new(Mutex::new(WebServerStatus::default()));
+    let (web_frame_tx, web_frame_rx) = watch::channel(Arc::new(Vec::<u8>::new()));
     let active_page_live: Arc<Mutex<u64>> = Arc::new(Mutex::new(config.editor.active_page_id));
     let carousel_skip = Arc::new(AtomicU64::new(0));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+
+    // Local Browser/Tablet MJPEG live display server (runs only when WebDisplay model is selected)
+    rt.spawn({
+        let cfg_r = config_rx.clone();
+        let st_w = Arc::clone(&web_status);
+        async move {
+            device::web::spawn_web_display_task(cfg_r, web_frame_rx, st_w);
+        }
+    });
 
     // Weather background task
     {
@@ -197,9 +218,10 @@ fn main() -> Result<()> {
         });
     }
 
-    // Dedicated render + HID output thread
+    // Dedicated render + display output thread
     let preview_w = Arc::clone(&preview);
     let status_w = Arc::clone(&status);
+    let web_status_w = Arc::clone(&web_status);
     let active_page_w = Arc::clone(&active_page_live);
     let skip_w = Arc::clone(&carousel_skip);
     let cfg_r = config_rx.clone();
@@ -212,6 +234,8 @@ fn main() -> Result<()> {
             wow_rx,
             preview_w,
             status_w,
+            web_frame_tx,
+            web_status_w,
             active_page_w,
             skip_w,
         );
@@ -269,6 +293,7 @@ fn main() -> Result<()> {
                 config_tx,
                 preview,
                 status,
+                web_status,
                 weather_tx.subscribe(),
                 bambu_rx_for_ui(&bambu_tx),
                 wow_tx.subscribe(),
@@ -372,14 +397,17 @@ fn build_demo_snapshot(cfg: &AppConfig, mut sysmon: plugins::sysmon::SysmonState
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_and_send_loop(
-    cfg_rx: watch::Receiver<AppConfig>,
-    weather_rx: watch::Receiver<WeatherState>,
-    media_rx: watch::Receiver<MediaState>,
-    bambu_rx: watch::Receiver<BambuState>,
-    wow_rx: watch::Receiver<WowState>,
-    preview: Arc<Mutex<Option<RgbaImage>>>,
+    mut cfg_rx: watch::Receiver<AppConfig>,
+    mut weather_rx: watch::Receiver<WeatherState>,
+    mut media_rx: watch::Receiver<MediaState>,
+    mut bambu_rx: watch::Receiver<BambuState>,
+    mut wow_rx: watch::Receiver<WowState>,
+    preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>>,
     status: Arc<Mutex<ConnectionStatus>>,
+    web_frame_tx: watch::Sender<Arc<Vec<u8>>>,
+    web_status: Arc<Mutex<WebServerStatus>>,
     active_page_live: Arc<Mutex<u64>>,
     carousel_skip: Arc<AtomicU64>,
 ) {
@@ -387,20 +415,30 @@ fn render_and_send_loop(
     let mut sysmon = SysmonCollector::new();
     let mut bg = BackgroundSource::default();
     let mut widget_images = WidgetImageStore::default();
-    let mut dev: Option<D69Device> = None;
+    let mut backend: Option<Box<dyn DisplayBackend>> = None;
+    let mut active_backend_key: Option<(DisplayModel, Option<u16>, Option<u16>, String)> = None;
     let mut last_reconnect = Instant::now() - Duration::from_secs(10);
     let mut last_brightness: Option<u8> = None;
     let mut last_screen_on: Option<bool> = None;
     let mut frames_sent: u64 = 0;
+    let mut preview_gen: u64 = 0;
+    let mut last_canvas: Option<Arc<RgbaImage>> = None;
+    let mut last_page_id: u64 = u64::MAX;
+    let mut last_indicator: Option<(usize, usize)> = None;
+    let mut last_clock_sec = String::new();
+    let mut last_bg_frame_idx: usize = usize::MAX;
+    let mut last_widget_anim_sig: Vec<(u64, usize)> = Vec::new();
     let mut carousel_index: usize = 0;
     let mut last_carousel_switch = Instant::now();
     let mut last_skip_seen = carousel_skip.load(Ordering::Relaxed);
     let mut last_hid_push = Instant::now() - Duration::from_secs(10);
+    let mut last_web_idle_encode = Instant::now() - Duration::from_secs(10);
 
     loop {
-        let mut cfg = cfg_rx.borrow().clone();
+        let cfg_changed = cfg_rx.has_changed().unwrap_or(false);
+        let mut cfg = cfg_rx.borrow_and_update().clone();
         cfg.editor.ensure_pages(cfg.bambulab.enabled);
-        let (cw, ch) = cfg.device.orientation.canvas_size();
+        let (cw, ch) = cfg.device.canvas_size();
         bg.ensure_loaded(cfg.background.image_path.as_deref(), cw, ch);
 
         let (page_to_render, indicator) = if cfg.dashboard.carousel_enabled {
@@ -444,6 +482,7 @@ fn render_and_send_loop(
         // Resolve static images and animated GIF frames for all Image widgets on this page
         let mut widget_frames = std::collections::HashMap::new();
         let mut used_keys = std::collections::HashSet::new();
+        let mut widget_anim_sig: Vec<(u64, usize)> = Vec::new();
         let (cols, rows) = editor::grid_dims(cfg.device.orientation);
         let cell_w = (cw as f32 - 20.0) / cols as f32;
         let cell_h = (ch as f32 - 20.0) / rows as f32;
@@ -453,9 +492,10 @@ fn render_and_send_loop(
                     let iw = ((inst.w as f32 * cell_w).round() as u32).saturating_sub(2).max(1);
                     let ih = ((inst.h as f32 * cell_h).round() as u32).saturating_sub(2).max(1);
                     let contain = inst.image_fit == ImageFit::Contain;
-                    if let Some(frame) =
+                    if let Some((frame, fidx)) =
                         widget_images.resolve_frame(path, iw, ih, contain, &mut used_keys)
                     {
+                        widget_anim_sig.push((inst.id, fidx));
                         widget_frames.insert(inst.id, frame);
                     }
                 }
@@ -463,120 +503,218 @@ fn render_and_send_loop(
         }
         widget_images.retain_only(&used_keys);
 
-        let snap = if cfg.general.demo_mode {
-            build_demo_snapshot(&cfg, sysmon.sample())
-        } else {
-            DashboardSnapshot {
-                clock: ClockState::now(),
-                sysmon: sysmon.sample(),
-                weather: weather_rx.borrow().clone(),
-                media: media_rx.borrow().clone(),
-                bambulab: bambu_rx.borrow().clone(),
-                wow: wow_rx.borrow().clone(),
+        let _ = bg.current_frame();
+        let bg_frame_idx = bg.current_frame_index();
+        let (sysmon_state, sysmon_refreshed) = sysmon.sample_throttled();
+        let clock_now = ClockState::now();
+        let weather_changed = weather_rx.has_changed().unwrap_or(false);
+        let media_changed = media_rx.has_changed().unwrap_or(false);
+        let bambu_changed = bambu_rx.has_changed().unwrap_or(false);
+        let wow_changed = wow_rx.has_changed().unwrap_or(false);
+
+        let needs_render = last_canvas.is_none()
+            || cfg_changed
+            || sysmon_refreshed
+            || weather_changed
+            || media_changed
+            || bambu_changed
+            || wow_changed
+            || page_to_render.id != last_page_id
+            || indicator != last_indicator
+            || clock_now.seconds_str != last_clock_sec
+            || bg_frame_idx != last_bg_frame_idx
+            || widget_anim_sig != last_widget_anim_sig;
+
+        let canvas = if needs_render {
+            let snap = if cfg.general.demo_mode {
+                build_demo_snapshot(&cfg, sysmon_state)
+            } else {
+                DashboardSnapshot {
+                    clock: clock_now.clone(),
+                    sysmon: sysmon_state,
+                    weather: weather_rx.borrow_and_update().clone(),
+                    media: media_rx.borrow_and_update().clone(),
+                    bambulab: bambu_rx.borrow_and_update().clone(),
+                    wow: wow_rx.borrow_and_update().clone(),
+                }
+            };
+
+            let rendered = Arc::new(renderer.render_page(
+                &cfg,
+                &snap,
+                bg.current_frame(),
+                &page_to_render,
+                &widget_frames,
+                indicator,
+            ));
+            preview_gen = preview_gen.wrapping_add(1);
+            if let Ok(mut guard) = preview.lock() {
+                *guard = Some((preview_gen, Arc::clone(&rendered)));
             }
+            last_page_id = page_to_render.id;
+            last_indicator = indicator;
+            last_clock_sec = clock_now.seconds_str;
+            last_bg_frame_idx = bg_frame_idx;
+            last_widget_anim_sig = widget_anim_sig;
+            last_canvas = Some(Arc::clone(&rendered));
+            rendered
+        } else {
+            Arc::clone(last_canvas.as_ref().expect("last_canvas initialized"))
         };
 
-        let canvas = renderer.render_page(
-            &cfg,
-            &snap,
-            bg.current_frame(),
-            &page_to_render,
-            &widget_frames,
-            indicator,
+        // Drop active hardware handle immediately if display model / port / VID / PID changed
+        let desired_key = (
+            cfg.device.model,
+            cfg.device.vid,
+            cfg.device.pid,
+            cfg.device.serial_port.clone(),
         );
-        if let Ok(mut guard) = preview.lock() {
-            *guard = Some(canvas.clone());
+        if active_backend_key.as_ref() != Some(&desired_key) {
+            backend = None;
+            active_backend_key = Some(desired_key);
+            last_reconnect = Instant::now() - Duration::from_secs(10);
+            last_brightness = None;
+            last_screen_on = None;
         }
 
-        // Connect / reconnect D69
-        if dev.is_none() && last_reconnect.elapsed() >= Duration::from_secs(3) {
-            last_reconnect = Instant::now();
-            match D69Device::open(cfg.device.vid, cfg.device.pid) {
-                Ok(d) => {
-                    tracing::info!(
-                        "Connected D69: {} ({:04X}:{:04X}) ser={}",
-                        d.summary.product,
-                        d.summary.vid,
-                        d.summary.pid,
-                        d.summary.serial
-                    );
-                    last_brightness = None;
-                    last_screen_on = None;
-                    dev = Some(d);
-                }
-                Err(e) => {
-                    if let Ok(mut st) = status.lock() {
-                        st.connected = false;
-                        st.last_error = Some(e.to_string());
+        match cfg.device.model {
+            DisplayModel::WebDisplay => {
+                let viewers_now = web_status.lock().map(|s| s.viewers).unwrap_or(0);
+                // Re-encode JPEG only when a new visual frame was rendered
+                if needs_render
+                    && (viewers_now > 0 || last_web_idle_encode.elapsed() >= Duration::from_secs(1))
+                {
+                    last_web_idle_encode = Instant::now();
+                    if let Ok(jpeg) = renderer.encode_jpeg_for_web(&canvas, cfg.device.jpeg_quality) {
+                        let _ = web_frame_tx.send(Arc::new(jpeg));
+                        frames_sent += 1;
                     }
                 }
-            }
-        }
-
-        if let Some(d) = dev.as_mut() {
-            let mut failed = None;
-
-            if last_screen_on != Some(cfg.device.screen_on) {
-                let res = if cfg.device.screen_on { d.wake() } else { d.sleep() };
-                if let Err(e) = res {
-                    failed = Some(e.to_string());
-                } else {
-                    last_screen_on = Some(cfg.device.screen_on);
+                if let (Ok(mut st), Ok(wst)) = (status.lock(), web_status.lock()) {
+                    st.connected = wst.running;
+                    st.product = if wst.running {
+                        format!("Web Stream ({})", wst.bind_addr)
+                    } else {
+                        "Browser / Tablet".to_string()
+                    };
+                    st.serial = format!("{} viewer(s)", wst.viewers);
+                    st.frames_sent = frames_sent;
+                    st.last_error = wst.last_error.clone();
                 }
             }
-
-            if failed.is_none() && last_brightness != Some(cfg.device.brightness) {
-                if let Err(e) = d.set_brightness(cfg.device.brightness) {
-                    failed = Some(e.to_string());
-                } else {
-                    last_brightness = Some(cfg.device.brightness);
+            DisplayModel::MonitorWindow => {
+                if needs_render && cfg.device.monitor_window_open {
+                    frames_sent += 1;
+                }
+                if let Ok(mut st) = status.lock() {
+                    st.connected = cfg.device.monitor_window_open;
+                    st.product = format!("HDMI / Monitor ({cw}x{ch})");
+                    st.serial = if cfg.device.monitor_fullscreen {
+                        "Fullscreen".to_string()
+                    } else {
+                        "Borderless".to_string()
+                    };
+                    st.frames_sent = frames_sent;
+                    st.last_error = None;
                 }
             }
-
-            if failed.is_none() {
-                if let Err(e) = d.heartbeat_if_due() {
-                    failed = Some(e.to_string());
+            DisplayModel::MiraboxD69 | DisplayModel::Turing35 | DisplayModel::Turing88 => {
+                // Connect / reconnect hardware display backend
+                if backend.is_none() && last_reconnect.elapsed() >= Duration::from_secs(3) {
+                    last_reconnect = Instant::now();
+                    match device::open_hardware_backend(&cfg) {
+                        Ok(Some(d)) => {
+                            let s = d.summary();
+                            tracing::info!(
+                                "Connected {:?}: {} ({:04X}:{:04X}) ser={}",
+                                cfg.device.model,
+                                s.product,
+                                s.vid,
+                                s.pid,
+                                s.serial
+                            );
+                            last_brightness = None;
+                            last_screen_on = None;
+                            backend = Some(d);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            if let Ok(mut st) = status.lock() {
+                                st.connected = false;
+                                st.product = cfg.device.model.profile().short_name.to_string();
+                                st.last_error = Some(e.to_string());
+                            }
+                        }
+                    }
                 }
-            }
 
-            let hid_interval = Duration::from_millis(1000 / u64::from(cfg.device.fps.clamp(1, 10)));
-            if failed.is_none() && cfg.device.screen_on && last_hid_push.elapsed() >= hid_interval {
-                last_hid_push = Instant::now();
-                match renderer.encode_for_hardware(&canvas, &cfg) {
-                    Ok((jpeg, w, h)) => {
-                        if let Err(e) = d.send_jpeg_frame(&jpeg, w, h) {
+                if let Some(d) = backend.as_mut() {
+                    let mut failed = None;
+
+                    if last_screen_on != Some(cfg.device.screen_on) {
+                        let res = if cfg.device.screen_on { d.wake() } else { d.sleep() };
+                        if let Err(e) = res {
+                            failed = Some(e.to_string());
+                        } else {
+                            last_screen_on = Some(cfg.device.screen_on);
+                        }
+                    }
+
+                    if failed.is_none() && last_brightness != Some(cfg.device.brightness) {
+                        if let Err(e) = d.set_brightness(cfg.device.brightness) {
+                            failed = Some(e.to_string());
+                        } else {
+                            last_brightness = Some(cfg.device.brightness);
+                        }
+                    }
+
+                    if failed.is_none() {
+                        if let Err(e) = d.heartbeat_if_due() {
+                            failed = Some(e.to_string());
+                        }
+                    }
+
+                    let max_fps = cfg.device.model.profile().max_fps;
+                    let hid_interval =
+                        Duration::from_millis((1000 / u64::from(cfg.device.fps.clamp(1, max_fps))).max(16));
+                    if failed.is_none()
+                        && cfg.device.screen_on
+                        && last_hid_push.elapsed() >= hid_interval
+                    {
+                        last_hid_push = Instant::now();
+                        if let Err(e) = d.send_frame(&canvas, &cfg, &renderer) {
                             failed = Some(e.to_string());
                         } else {
                             frames_sent += 1;
                         }
                     }
-                    Err(e) => {
-                        failed = Some(e.to_string());
+
+                    let s = d.summary().clone();
+                    if let Ok(mut st) = status.lock() {
+                        st.vid = s.vid;
+                        st.pid = s.pid;
+                        st.product = s.product;
+                        st.serial = s.serial;
+                        st.frames_sent = frames_sent;
+                        if let Some(err) = &failed {
+                            st.connected = false;
+                            st.last_error = Some(err.clone());
+                        } else {
+                            st.connected = true;
+                            st.last_error = None;
+                        }
+                    }
+
+                    if failed.is_some() {
+                        backend = None;
                     }
                 }
             }
-
-            if let Ok(mut st) = status.lock() {
-                st.vid = d.summary.vid;
-                st.pid = d.summary.pid;
-                st.product = d.summary.product.clone();
-                st.serial = d.summary.serial.clone();
-                st.frames_sent = frames_sent;
-                if let Some(err) = &failed {
-                    st.connected = false;
-                    st.last_error = Some(err.clone());
-                } else {
-                    st.connected = true;
-                    st.last_error = None;
-                }
-            }
-
-            if failed.is_some() {
-                dev = None;
-            }
         }
 
-        let interval_ms = 1000 / u64::from(cfg.device.fps.clamp(1, 10));
+        let max_fps = cfg.device.model.profile().max_fps;
+        let eff_fps = cfg.device.fps.clamp(1, max_fps);
+        let interval_ms = (1000 / u64::from(eff_fps)).clamp(33, 50);
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }
@@ -960,6 +1098,38 @@ fn run_render_theme_previews(cfg: &AppConfig, out_dir: &str) -> Result<()> {
         let file = std::path::Path::new(out_dir).join(format!("{}.png", entry.id));
         img.save(&file)?;
         println!("Saved {}", file.display());
+    }
+    Ok(())
+}
+
+fn run_render_display_previews(cfg: &AppConfig, out_dir: &str) -> Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let mut demo_cfg = cfg.clone();
+    demo_cfg.bambulab.enabled = true;
+    demo_cfg.wow.enabled = true;
+    demo_cfg.editor.pages = editor::default_pages(true);
+    let mut sysmon = SysmonCollector::new();
+    let snap = build_demo_snapshot(&demo_cfg, sysmon.sample());
+    let renderer = DashboardRenderer::new();
+    let empty_frames = std::collections::HashMap::new();
+    let overview = &demo_cfg.editor.pages[0];
+
+    let targets = [
+        ("d69_1280x480", DisplayModel::MiraboxD69, DisplayResolutionPreset::Bar1280x480),
+        ("turing35_480x320", DisplayModel::Turing35, DisplayResolutionPreset::Hd1280x720),
+        ("turing88_1920x480", DisplayModel::Turing88, DisplayResolutionPreset::Ultrawide1920x480),
+        ("web_1280x720", DisplayModel::WebDisplay, DisplayResolutionPreset::Hd1280x720),
+        ("hdmi_1920x1080", DisplayModel::MonitorWindow, DisplayResolutionPreset::Fhd1920x1080),
+        ("hdmi_2560x1440", DisplayModel::MonitorWindow, DisplayResolutionPreset::Qhd2560x1440),
+    ];
+
+    for (name, model, preset) in targets {
+        demo_cfg.device.model = model;
+        demo_cfg.device.resolution_preset = preset;
+        let img = renderer.render_page(&demo_cfg, &snap, None, overview, &empty_frames, Some((0, 4)));
+        let file = std::path::Path::new(out_dir).join(format!("{name}.png"));
+        img.save(&file)?;
+        println!("Saved {} ({}x{})", file.display(), img.width(), img.height());
     }
     Ok(())
 }

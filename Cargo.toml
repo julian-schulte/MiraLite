@@ -2,7 +2,7 @@
 name = "miralite"
 version = "0.1.0"
 edition = "2021"
-description = "MiraLite — Ultra-lightweight cross-platform Rust controller for Mirabox D69/D69SE USB-HID desk displays"
+description = "MiraLite — Ultra-lightweight cross-platform Rust desk display controller (Mirabox D69, Turing Smart Screen, HDMI monitors & tablets)"
 license = "MIT"
 
 [dependencies]
@@ -21,9 +21,10 @@ rumqttc = "0.25"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serialport = "4.6"
 sysinfo = "0.31"
 tiny-skia = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

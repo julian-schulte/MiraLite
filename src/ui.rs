@@ -1,5 +1,8 @@
 use crate::autostart;
 use crate::config::{AppConfig, ImageFit, Orientation, WidgetInstance, WidgetKind};
+use crate::device::display::{DisplayModel, DisplayResolutionPreset};
+use crate::device::turing::{list_serial_ports, SerialPortSummary};
+use crate::device::web::WebServerStatus;
 use crate::device::ConnectionStatus;
 use crate::editor::{self, ResizeEdge};
 use crate::i18n::{self, Language};
@@ -243,7 +246,8 @@ pub struct MiraApp {
     profile_editor: Option<ProfileEditorDraft>,
     config: AppConfig,
     config_tx: watch::Sender<AppConfig>,
-    preview: Arc<Mutex<Option<RgbaImage>>>,
+    preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>>,
+    last_preview_gen: u64,
     preview_tex: Option<egui::TextureHandle>,
     status: Arc<Mutex<ConnectionStatus>>,
     weather: watch::Receiver<WeatherState>,
@@ -274,6 +278,11 @@ pub struct MiraApp {
     theme_store: ThemeLibraryStore,
     theme_textures: HashMap<String, egui::TextureHandle>,
     theme_filter: ThemeFilter,
+    // Multi-display state
+    web_status: Arc<Mutex<WebServerStatus>>,
+    serial_ports: Vec<SerialPortSummary>,
+    serial_ports_scanned: bool,
+    web_copy_notice: Option<Instant>,
 }
 
 impl MiraApp {
@@ -282,8 +291,9 @@ impl MiraApp {
         profile_store: ProfileStore,
         config: AppConfig,
         config_tx: watch::Sender<AppConfig>,
-        preview: Arc<Mutex<Option<RgbaImage>>>,
+        preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>>,
         status: Arc<Mutex<ConnectionStatus>>,
+        web_status: Arc<Mutex<WebServerStatus>>,
         weather: watch::Receiver<WeatherState>,
         bambu: watch::Receiver<BambuState>,
         wow: watch::Receiver<WowState>,
@@ -301,6 +311,7 @@ impl MiraApp {
             config,
             config_tx,
             preview,
+            last_preview_gen: 0,
             preview_tex: None,
             status,
             weather,
@@ -328,6 +339,10 @@ impl MiraApp {
             theme_store: ThemeLibraryStore::new(rt_handle),
             theme_textures: HashMap::new(),
             theme_filter: ThemeFilter::All,
+            web_status,
+            serial_ports: Vec::new(),
+            serial_ports_scanned: false,
+            web_copy_notice: None,
         }
     }
 
@@ -705,23 +720,41 @@ impl eframe::App for MiraApp {
             }
         }
 
-        // Repaint faster while dragging widgets; calm 300ms cadence otherwise
-        let repaint_ms = if self.drag_state.is_some() { 16 } else { 300 };
+        // Match UI repaint rate to drag state, open HDMI monitor window, or live preview FPS (30 FPS max)
+        let max_fps = self.config.device.model.profile().max_fps;
+        let eff_fps = self.config.device.fps.clamp(1, max_fps);
+        let monitor_live = self.config.device.model == DisplayModel::MonitorWindow
+            && self.config.device.monitor_window_open;
+        let repaint_ms = if self.drag_state.is_some() {
+            16
+        } else if monitor_live || (self.active_tab == NavTab::Display && eff_fps > 3) {
+            (1000 / u64::from(eff_fps)).clamp(33, 300)
+        } else {
+            300
+        };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
-        if let Ok(guard) = self.preview.lock() {
-            if let Some(img) = guard.as_ref() {
-                let size = [img.width() as usize, img.height() as usize];
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                match &mut self.preview_tex {
-                    Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.preview_tex = Some(ctx.load_texture(
-                            "d69_preview",
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
+        // Only upload preview texture to GPU when the render thread actually produced a newer frame
+        let next_frame = self.preview.lock().ok().and_then(|guard| {
+            let (gen, img) = guard.as_ref()?;
+            if *gen != self.last_preview_gen {
+                Some((*gen, Arc::clone(img)))
+            } else {
+                None
+            }
+        });
+        if let Some((gen, img)) = next_frame {
+            self.last_preview_gen = gen;
+            let size = [img.width() as usize, img.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+            match &mut self.preview_tex {
+                Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.preview_tex = Some(ctx.load_texture(
+                        "d69_preview",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
                 }
             }
         }
@@ -778,14 +811,70 @@ impl eframe::App for MiraApp {
                     );
 
                     ui.add_space(14.0);
-                    let (led_col, status_txt) = if dev_status.connected {
-                        let frames = dev_status.frames_sent.to_string();
-                        (
-                            ACCENT,
-                            i18n::t_args(lang, "app.status.connected", &[("frames", &frames)]),
+                    // Quick Display Target selector in top bar
+                    let mut top_model_changed = false;
+                    let (cw_top, ch_top) = self.config.device.canvas_size();
+                    let top_sel_text = format!(
+                        "{}  {}×{}",
+                        self.config.device.model.profile().short_name,
+                        cw_top,
+                        ch_top
+                    );
+                    egui::ComboBox::from_id_salt("top_display_model")
+                        .selected_text(
+                            egui::RichText::new(top_sel_text)
+                                .size(11.5)
+                                .monospace()
+                                .color(TEXT_PRIMARY),
                         )
-                    } else {
-                        (STATUS_AMBER, i18n::t(lang, "app.status.preview_mode"))
+                        .width(205.0)
+                        .show_ui(ui, |ui| {
+                            for m in DisplayModel::ALL {
+                                let p = m.profile();
+                                let lbl = format!("{}  ({})", m.label(lang), p.transport);
+                                if ui
+                                    .selectable_value(&mut self.config.device.model, m, lbl)
+                                    .changed()
+                                {
+                                    top_model_changed = true;
+                                }
+                            }
+                        });
+                    if top_model_changed {
+                        self.selected_widget_id = None;
+                        self.undo_stack.clear();
+                        self.push_config(true);
+                    }
+
+                    ui.add_space(8.0);
+                    let web_st = self.web_status.lock().map(|s| s.clone()).unwrap_or_default();
+                    let (led_col, status_txt) = match self.config.device.model {
+                        DisplayModel::WebDisplay => {
+                            if web_st.running {
+                                let v = web_st.viewers.to_string();
+                                (ACCENT, i18n::t_args(lang, "displays.web_status_live", &[("viewers", &v)]))
+                            } else {
+                                (STATUS_AMBER, i18n::t(lang, "displays.web_status_starting"))
+                            }
+                        }
+                        DisplayModel::MonitorWindow => {
+                            if self.config.device.monitor_window_open {
+                                (ACCENT, i18n::t(lang, "displays.monitor_active_badge"))
+                            } else {
+                                (STATUS_AMBER, i18n::t(lang, "app.status.preview_mode"))
+                            }
+                        }
+                        _ => {
+                            if dev_status.connected {
+                                let frames = dev_status.frames_sent.to_string();
+                                (
+                                    ACCENT,
+                                    i18n::t_args(lang, "app.status.connected", &[("frames", &frames)]),
+                                )
+                            } else {
+                                (STATUS_AMBER, i18n::t(lang, "app.status.preview_mode"))
+                            }
+                        }
                     };
                     status_badge(ui, led_col, &status_txt);
 
@@ -951,6 +1040,9 @@ impl eframe::App for MiraApp {
 
         // 6. Profile Switcher & Profile Editor overlays
         self.render_profile_windows(ctx);
+
+        // 7. Secondary Borderless HDMI / Monitor Display Window (if active)
+        self.render_monitor_viewport(ctx);
     }
 }
 
@@ -988,7 +1080,8 @@ impl MiraApp {
             // Highlight target snap cell if hovering over the live preview
             if let Some(preview_rect) = self.last_preview_rect {
                 let ori = self.config.device.orientation;
-                let grid_rect = inner_grid_rect(preview_rect, ori);
+                let (cw, ch) = self.config.device.canvas_size();
+                let grid_rect = inner_grid_rect(preview_rect, cw, ch);
                 if preview_rect.contains(pos) {
                     let (cols, rows) = editor::grid_dims(ori);
                     let cell_w = grid_rect.width() / cols as f32;
@@ -1824,7 +1917,7 @@ impl MiraApp {
                     } else {
                         i18n::t(lang, "pages.custom_badge")
                     };
-                    let (cw, ch) = ori.canvas_size();
+                    let (cw, ch) = self.config.device.canvas_size();
                     ui.label(
                         egui::RichText::new(format!("{kind_badge}  {cw}×{ch}  {cols}×{rows}"))
                             .size(11.0)
@@ -1909,9 +2002,10 @@ impl MiraApp {
                     let avail_w = ui.available_width().min(860.0);
                     let tex_size = tex.size_vec2();
                     let aspect = (tex_size.y / tex_size.x.max(1.0)).max(0.2);
-                    let (draw_w, draw_h) = if ori == Orientation::Portrait {
-                        let h = 420.0_f32;
-                        ((h / aspect).min(avail_w), h)
+                    let max_h = 420.0_f32;
+                    let (draw_w, draw_h) = if ori == Orientation::Portrait || avail_w * aspect > max_h {
+                        let w = (max_h / aspect).min(avail_w);
+                        (w, w * aspect)
                     } else {
                         (avail_w, avail_w * aspect)
                     };
@@ -2027,17 +2121,365 @@ impl MiraApp {
                 panel_heading(ui, &i18n::t(lang, "display.panel_card"));
                 ui.add_space(8.0);
 
-                if setting_toggle_row(
-                    ui,
-                    &i18n::t(lang, "display.wake_toggle"),
-                    &i18n::t(lang, "display.wake_desc"),
-                    &mut self.config.device.screen_on,
-                ) {
-                    changed = true;
-                    immediate = true;
+                // Target Display selector + model summary
+                let active_model = self.config.device.model;
+                let profile = active_model.profile();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::t(lang, "displays.target_label"))
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("panel_display_model")
+                            .selected_text(active_model.label(lang))
+                            .width(210.0)
+                            .show_ui(ui, |ui| {
+                                for m in DisplayModel::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.device.model,
+                                            m,
+                                            m.label(lang),
+                                        )
+                                        .changed()
+                                    {
+                                        self.selected_widget_id = None;
+                                        self.undo_stack.clear();
+                                        changed = true;
+                                        immediate = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(self.config.device.model.description(lang))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                hairline_divider(ui);
+                ui.add_space(8.0);
+
+                // Context-specific controls for the active display model
+                if profile.supports_resolution_preset {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "displays.resolution_preset"))
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("display_res_preset")
+                                .selected_text(self.config.device.resolution_preset.label())
+                                .width(210.0)
+                                .show_ui(ui, |ui| {
+                                    for p in DisplayResolutionPreset::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.device.resolution_preset,
+                                                p,
+                                                p.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                            immediate = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(6.0);
                 }
 
-                ui.add_space(8.0);
+                // Turing USB-Serial COM port selector
+                if profile.supports_serial_port {
+                    if !self.serial_ports_scanned {
+                        self.serial_ports = list_serial_ports();
+                        self.serial_ports_scanned = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "displays.serial_port"))
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(i18n::t(lang, "displays.serial_refresh"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.serial_ports = list_serial_ports();
+                            }
+                            let selected_label = if self.config.device.serial_port.is_empty() {
+                                i18n::t(lang, "displays.serial_auto")
+                            } else {
+                                self.config.device.serial_port.clone()
+                            };
+                            egui::ComboBox::from_id_salt("turing_serial_port")
+                                .selected_text(selected_label)
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.device.serial_port,
+                                            String::new(),
+                                            i18n::t(lang, "displays.serial_auto"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                        immediate = true;
+                                    }
+                                    if self.serial_ports.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(i18n::t(lang, "displays.serial_none"))
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    for sp in &self.serial_ports {
+                                        let suffix = if sp.product.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" ({})", sp.product)
+                                        };
+                                        let tag = if sp.likely_turing { " ★" } else { "" };
+                                        let label = format!("{}{suffix}{tag}", sp.port_name);
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.device.serial_port,
+                                                sp.port_name.clone(),
+                                                label,
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                            immediate = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+
+                // HDMI / Secondary Monitor Window controls
+                if self.config.device.model == DisplayModel::MonitorWindow {
+                    let is_open = self.config.device.monitor_window_open;
+                    let btn_txt = if is_open {
+                        i18n::t(lang, "displays.monitor_close")
+                    } else {
+                        i18n::t(lang, "displays.monitor_open")
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(btn_txt)
+                            .size(13.0)
+                            .strong()
+                            .color(if is_open { TEXT_PRIMARY } else { egui::Color32::from_rgb(8, 12, 10) }),
+                    )
+                    .fill(if is_open {
+                        egui::Color32::from_rgb(40, 22, 24)
+                    } else {
+                        ACCENT
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if is_open { STATUS_RED } else { ACCENT },
+                    ))
+                    .min_size(egui::vec2(ui.available_width(), 32.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.config.device.monitor_window_open = !is_open;
+                        changed = true;
+                        immediate = true;
+                    }
+                    ui.add_space(8.0);
+                    if setting_toggle_row(
+                        ui,
+                        &i18n::t(lang, "displays.monitor_fullscreen"),
+                        &i18n::t(lang, "displays.monitor_fullscreen_desc"),
+                        &mut self.config.device.monitor_fullscreen,
+                    ) {
+                        changed = true;
+                        immediate = true;
+                    }
+                    if setting_toggle_row(
+                        ui,
+                        &i18n::t(lang, "displays.monitor_topmost"),
+                        &i18n::t(lang, "displays.monitor_topmost_desc"),
+                        &mut self.config.device.monitor_always_on_top,
+                    ) {
+                        changed = true;
+                        immediate = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "displays.monitor_pos"))
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.device.monitor_pos[1])
+                                        .speed(10.0)
+                                        .prefix("Y: "),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.device.monitor_pos[0])
+                                        .speed(10.0)
+                                        .prefix("X: "),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t(lang, "displays.monitor_hint"))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                // Browser / Tablet Local Web Stream controls
+                if self.config.device.model == DisplayModel::WebDisplay {
+                    let wst = self.web_status.lock().map(|s| s.clone()).unwrap_or_default();
+                    let primary_url = wst
+                        .lan_url
+                        .clone()
+                        .unwrap_or_else(|| {
+                            if wst.local_url.is_empty() {
+                                format!("http://127.0.0.1:{}", self.config.device.web_port.max(1024))
+                            } else {
+                                wst.local_url.clone()
+                            }
+                        });
+
+                    egui::Frame::none()
+                        .fill(BG_INPUT)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_ACTIVE))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&primary_url)
+                                    .size(13.0)
+                                    .monospace()
+                                    .strong()
+                                    .color(ACCENT),
+                            );
+                            if wst.lan_url.is_some() && !wst.local_url.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("Local: {}", wst.local_url))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                            if let Some(err) = &wst.last_error {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .size(11.0)
+                                        .color(STATUS_RED),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(i18n::t(lang, "displays.web_copy_url"))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    ui.output_mut(|o| o.copied_text = primary_url.clone());
+                                    self.web_copy_notice = Some(Instant::now());
+                                }
+                                if ui
+                                    .button(i18n::t(lang, "displays.web_open_browser"))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    ctx.open_url(egui::OpenUrl::new_tab(&primary_url));
+                                }
+                            });
+                            if let Some(ts) = self.web_copy_notice {
+                                if ts.elapsed() < Duration::from_secs(3) {
+                                    ui.label(
+                                        egui::RichText::new(i18n::t(lang, "displays.web_copied"))
+                                            .size(11.0)
+                                            .color(ACCENT),
+                                    );
+                                }
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "displays.web_port"))
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut port_val = self.config.device.web_port.max(1024);
+                            if ui
+                                .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
+                                .changed()
+                            {
+                                self.config.device.web_port = port_val;
+                                changed = true;
+                                immediate = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if setting_toggle_row(
+                        ui,
+                        &i18n::t(lang, "displays.web_allow_lan"),
+                        &i18n::t(lang, "displays.web_allow_lan_desc"),
+                        &mut self.config.device.web_allow_lan,
+                    ) {
+                        changed = true;
+                        immediate = true;
+                    }
+                    ui.add_space(6.0);
+                }
+
+                if profile.supports_sleep {
+                    if setting_toggle_row(
+                        ui,
+                        &i18n::t(lang, "display.wake_toggle"),
+                        &i18n::t(lang, "display.wake_desc"),
+                        &mut self.config.device.screen_on,
+                    ) {
+                        changed = true;
+                        immediate = true;
+                    }
+                    ui.add_space(8.0);
+                }
+
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(i18n::t(lang, "display.orientation"))
@@ -2075,24 +2517,31 @@ impl MiraApp {
                 });
 
                 ui.add_space(6.0);
+                if profile.supports_brightness {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.device.brightness, 0..=100)
+                                .text(i18n::t(lang, "display.brightness")),
+                        )
+                        .changed();
+                }
                 changed |= ui
                     .add(
-                        egui::Slider::new(&mut self.config.device.brightness, 0..=100)
-                            .text(i18n::t(lang, "display.brightness")),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.config.device.fps, 1..=10)
+                        egui::Slider::new(&mut self.config.device.fps, 1..=profile.max_fps)
                             .text(i18n::t(lang, "display.fps")),
                     )
                     .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.config.device.jpeg_quality, 30..=95)
-                            .text(i18n::t(lang, "display.jpeg_quality")),
-                    )
-                    .changed();
+                if matches!(
+                    self.config.device.model,
+                    DisplayModel::MiraboxD69 | DisplayModel::WebDisplay
+                ) {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.device.jpeg_quality, 30..=95)
+                                .text(i18n::t(lang, "display.jpeg_quality")),
+                        )
+                        .changed();
+                }
 
                 ui.add_space(10.0);
                 hairline_divider(ui);
@@ -2155,7 +2604,8 @@ impl MiraApp {
     ) {
         let ori = self.config.device.orientation;
         let (cols, rows) = editor::grid_dims(ori);
-        let grid_rect = inner_grid_rect(preview_rect, ori);
+        let (cw, ch) = self.config.device.canvas_size();
+        let grid_rect = inner_grid_rect(preview_rect, cw, ch);
         let cell_w = grid_rect.width() / cols as f32;
         let cell_h = grid_rect.height() / rows as f32;
 
@@ -4930,12 +5380,109 @@ impl MiraApp {
             }
         }
     }
+
+    fn render_monitor_viewport(&mut self, ctx: &egui::Context) {
+        if self.config.device.model != DisplayModel::MonitorWindow
+            || !self.config.device.monitor_window_open
+        {
+            return;
+        }
+        let (cw, ch) = self.config.device.canvas_size();
+        let fullscreen = self.config.device.monitor_fullscreen;
+        let always_on_top = self.config.device.monitor_always_on_top;
+        let pos = self.config.device.monitor_pos;
+        let tex_id = self.preview_tex.as_ref().map(|t| (t.id(), t.size_vec2()));
+        let mut close_requested = false;
+        let mut toggle_fullscreen = false;
+
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("MiraLite Display")
+            .with_decorations(false)
+            .with_inner_size([cw as f32, ch as f32])
+            .with_position([pos[0], pos[1]])
+            .with_fullscreen(fullscreen);
+        if always_on_top {
+            builder = builder.with_always_on_top();
+        }
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("miralite_hdmi_display"),
+            builder,
+            |vctx, _class| {
+                if vctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                    close_requested = true;
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(egui::Color32::BLACK))
+                    .show(vctx, |ui| {
+                        let rect = ui.max_rect();
+                        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                        if resp.drag_started() && !fullscreen {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if resp.double_clicked() {
+                            toggle_fullscreen = true;
+                        }
+                        if let Some((tid, tsz)) = tex_id {
+                            let aspect = (tsz.x / tsz.y.max(1.0)).max(0.1);
+                            let avail_aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
+                            let (dw, dh) = if avail_aspect > aspect {
+                                (rect.height() * aspect, rect.height())
+                            } else {
+                                (rect.width(), rect.width() / aspect)
+                            };
+                            let draw_rect = egui::Rect::from_center_size(
+                                rect.center(),
+                                egui::vec2(dw, dh),
+                            );
+                            ui.painter().image(
+                                tid,
+                                draw_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                        if resp.hovered() {
+                            let pill = egui::Rect::from_min_size(
+                                egui::pos2(rect.right() - 280.0, rect.bottom() - 32.0),
+                                egui::vec2(268.0, 22.0),
+                            );
+                            ui.painter().rect(
+                                pill,
+                                egui::Rounding::same(11.0),
+                                egui::Color32::from_rgba_unmultiplied(10, 12, 14, 190),
+                                egui::Stroke::new(1.0_f32, BORDER_ACTIVE),
+                            );
+                            ui.painter().text(
+                                pill.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Drag to move · Double-click fullscreen · Esc close",
+                                egui::FontId::proportional(11.0),
+                                TEXT_SECONDARY,
+                            );
+                        }
+                    });
+            },
+        );
+
+        if close_requested {
+            self.config.device.monitor_window_open = false;
+            self.push_config(true);
+        } else if toggle_fullscreen {
+            self.config.device.monitor_fullscreen = !self.config.device.monitor_fullscreen;
+            self.push_config(true);
+        }
+    }
 }
 
-fn inner_grid_rect(preview_rect: egui::Rect, ori: Orientation) -> egui::Rect {
-    let (cw, ch) = ori.canvas_size();
-    let mx = preview_rect.width() * (10.0 / cw as f32);
-    let my = preview_rect.height() * (10.0 / ch as f32);
+fn inner_grid_rect(preview_rect: egui::Rect, cw: u32, ch: u32) -> egui::Rect {
+    let dpi = ((cw.max(ch) as f32 / 1280.0).min(cw.min(ch) as f32 / 720.0)).clamp(1.0, 3.0);
+    let m = if cw <= 600 || ch <= 360 { 4.0 } else { 10.0 * dpi };
+    let mx = preview_rect.width() * (m / cw.max(1) as f32);
+    let my = preview_rect.height() * (m / ch.max(1) as f32);
     egui::Rect::from_min_max(
         preview_rect.min + egui::vec2(mx, my),
         preview_rect.max - egui::vec2(mx, my),
