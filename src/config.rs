@@ -1,3 +1,4 @@
+use crate::device::display::{DisplayModel, DisplayResolutionPreset};
 use crate::i18n::{self, Language};
 use crate::themes::ThemeStyle;
 use anyhow::{Context, Result};
@@ -24,7 +25,26 @@ impl Orientation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DeviceConfig {
+    /// Active target display model (Mirabox D69, Turing 3.5"/8.8", HDMI Window, or Browser/Tablet).
+    pub model: DisplayModel,
+    /// Resolution preset used by HDMI/Monitor Window and Browser/Tablet displays.
+    pub resolution_preset: DisplayResolutionPreset,
+    /// Optional serial port override for Turing USB-Serial displays (empty = auto-detect).
+    pub serial_port: String,
+    /// Port for the local Browser/Tablet live display HTTP/MJPEG stream.
+    pub web_port: u16,
+    /// Allow LAN devices (tablets/phones on local Wi-Fi) to connect to the web stream.
+    pub web_allow_lan: bool,
+    /// Open borderless HDMI / secondary monitor display window.
+    pub monitor_window_open: bool,
+    /// Render borderless HDMI / secondary monitor window in fullscreen.
+    pub monitor_fullscreen: bool,
+    /// Keep HDMI / secondary monitor window always on top.
+    pub monitor_always_on_top: bool,
+    /// Initial window position `[x, y]` for the HDMI / secondary monitor window.
+    pub monitor_pos: [f32; 2],
     /// Optional hex/decimal Vendor ID override. Defaults to auto-detect (0x2100).
     pub vid: Option<u16>,
     /// Optional hex/decimal Product ID override. Defaults to auto-detect (0x0027).
@@ -33,19 +53,34 @@ pub struct DeviceConfig {
     pub brightness: u8,
     /// Dashboard layout orientation.
     pub orientation: Orientation,
-    /// Target frames per second pushed to the D69 (1..=10).
+    /// Target frames per second pushed to the display (1..=10).
     pub fps: u8,
     /// Whether the panel backlight should be awake.
     pub screen_on: bool,
-    /// Rotate landscape frames 90 deg CW to match the native 480x1280 panel.
+    /// Rotate landscape frames 90 deg CW to match native portrait panels (D69 / Turing 8.8").
     pub rotate_landscape_for_hardware: bool,
     /// JPEG compression quality (1..=95).
     pub jpeg_quality: u8,
 }
 
+impl DeviceConfig {
+    pub fn canvas_size(&self) -> (u32, u32) {
+        self.model.canvas_size(self.orientation, self.resolution_preset)
+    }
+}
+
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
+            model: DisplayModel::MiraboxD69,
+            resolution_preset: DisplayResolutionPreset::Hd1280x720,
+            serial_port: String::new(),
+            web_port: 4690,
+            web_allow_lan: false,
+            monitor_window_open: false,
+            monitor_fullscreen: false,
+            monitor_always_on_top: false,
+            monitor_pos: [120.0, 120.0],
             vid: None,
             pid: None,
             brightness: 80,

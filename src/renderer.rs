@@ -175,7 +175,7 @@ impl DashboardRenderer {
         theme: &ThemeStyle,
         anim_phase: f32,
     ) -> RgbaImage {
-        let (w, h) = cfg.device.orientation.canvas_size();
+        let (w, h) = cfg.device.canvas_size();
         let mut pixmap = Pixmap::new(w, h).expect("valid pixmap size");
 
         if let Some(bg) = bg_frame {
@@ -250,7 +250,7 @@ impl DashboardRenderer {
         carousel_indicator: Option<(usize, usize)>,
     ) -> RgbaImage {
         let theme = resolve_active_style(cfg);
-        let (w, h) = cfg.device.orientation.canvas_size();
+        let (w, h) = cfg.device.canvas_size();
         let mut pixmap = Pixmap::new(w, h).expect("valid pixmap size");
 
         // 1. Background: themed canvas or custom image/GIF with dim scrim
@@ -334,7 +334,7 @@ impl DashboardRenderer {
         theme: &ThemeStyle,
         anim_phase: f32,
     ) {
-        let m = if theme.frame_style == FrameStyle::MinimalFlat {
+        let m = if theme.frame_style == FrameStyle::MinimalFlat || w <= 600 || h <= 360 {
             4.0
         } else {
             10.0
@@ -539,14 +539,20 @@ impl DashboardRenderer {
         let lang = cfg.general.language;
         let ps = theme.padding_scale.clamp(0.42, 1.30);
         let fs = theme.font_scale.clamp(0.85, 1.35);
-        let base_pad = if w < 360.0 || h < 130.0 { 16.0 } else { 24.0 };
-        let pad = (base_pad * ps).max(8.0);
+        let base_pad = if w < 220.0 || h < 110.0 {
+            8.0
+        } else if w < 360.0 || h < 130.0 {
+            16.0
+        } else {
+            24.0
+        };
+        let pad = (base_pad * ps).max(6.0);
         let px = x + pad;
         let inner_w = (w - pad * 2.0).max(40.0);
         let clk_font = clock_font_for(theme);
         let body_font = primary_font_for(theme);
 
-        let show_hdr = h >= 140.0 && theme.frame_style != FrameStyle::MinimalFlat;
+        let show_hdr = h >= 140.0 && w >= 220.0 && theme.frame_style != FrameStyle::MinimalFlat;
         if show_hdr {
             draw_themed_indicator(pixmap, px, y + pad, theme.accent, theme);
             self.draw_text(
@@ -577,7 +583,7 @@ impl DashboardRenderer {
         let max_by_h = h * h_factor;
         let time_size = (max_by_w.min(max_by_h) * (if theme.frame_style == FrameStyle::MinimalFlat { 1.06 } else { 1.0 }))
             .min(max_by_w)
-            .clamp(32.0, 210.0);
+            .clamp(22.0, 210.0);
 
         let time_y = if theme.clock_font == ClockFont::RyzoneDisplay && h >= 150.0 {
             y + h * 0.56 + time_size * 0.14
@@ -791,10 +797,10 @@ impl DashboardRenderer {
         let lang = cfg.general.language;
         let ps = theme.padding_scale.clamp(0.42, 1.30);
         let fs = theme.font_scale.clamp(0.85, 1.35);
-        let pad = ((if w < 360.0 { 16.0 } else { 24.0 }) * ps).max(10.0);
+        let pad = ((if w < 220.0 { 8.0 } else if w < 360.0 { 16.0 } else { 24.0 }) * ps).max(6.0);
         let px = x + pad;
-        let bw = (w - pad * 2.0).max(80.0);
-        let segs = ((bw / 15.0) as usize).clamp(10, 36);
+        let bw = (w - pad * 2.0).max(50.0);
+        let segs = ((bw / 15.0) as usize).clamp(8, 36);
         let body_font = primary_font_for(theme);
         let val_font = value_font_for(theme);
 
@@ -820,8 +826,8 @@ impl DashboardRenderer {
         let usable_h = (h - (usable_top - y) - footer_h - trace_h).max(110.0);
         let row_step = usable_h / 3.0;
         let bar_h = (row_step * (if theme.body_bold { 0.30 } else { 0.28 })).clamp(10.0, 22.0);
-        let lbl_size = ((if w < 350.0 { 15.0 } else { 18.0 }) * fs).min(24.0);
-        let val_size = ((if w < 350.0 { 17.0 } else { 21.0 }) * fs).min(27.0);
+        let lbl_size = ((if w < 220.0 { 11.0 } else if w < 350.0 { 15.0 } else { 18.0 }) * fs).min(24.0);
+        let val_size = ((if w < 220.0 { 12.0 } else if w < 350.0 { 17.0 } else { 21.0 }) * fs).min(27.0);
 
         // Row 1: CPU
         let r1 = usable_top + (18.0 * fs).min(24.0);
@@ -1009,9 +1015,9 @@ impl DashboardRenderer {
         let lang = cfg.general.language;
         let ps = theme.padding_scale.clamp(0.42, 1.30);
         let fs = theme.font_scale.clamp(0.85, 1.35);
-        let pad = ((if w < 380.0 { 16.0 } else { 24.0 }) * ps).max(10.0);
+        let pad = ((if w < 220.0 { 8.0 } else if w < 380.0 { 16.0 } else { 24.0 }) * ps).max(6.0);
         let px = x + pad;
-        let bw = (w - pad * 2.0).max(80.0);
+        let bw = (w - pad * 2.0).max(50.0);
         let body_font = primary_font_for(theme);
         let val_font = value_font_for(theme);
         let header = if cfg.bambulab.printer_name.is_empty() {
@@ -1040,8 +1046,8 @@ impl DashboardRenderer {
         let st_font = if is_ryzone { FontKind::RyzoneDisplay } else { body_font };
         let pct_font = if is_ryzone { FontKind::RyzoneDisplay } else { val_font };
         let st_scale = if is_ryzone { 1.36 } else { 1.0 };
-        let st_size = ((h * 0.11).min(w * 0.08) * fs * st_scale).clamp(22.0, 62.0);
-        let pct_size = (st_size * 1.12).clamp(26.0, 68.0);
+        let st_size = ((h * 0.11).min(w * 0.10) * fs * st_scale).clamp(14.0, 62.0);
+        let pct_size = (st_size * 1.12).clamp(16.0, 68.0);
         let st_y = y + pad + (24.0 * ps).max(16.0) + st_size * (if is_ryzone { 0.80 } else { 1.0 });
         self.draw_text(pixmap, st_font, &b.status_label(lang).to_uppercase(), px, st_y, st_size, state_col);
         self.draw_text_right(pixmap, pct_font, &format!("{}%", b.mc_percent), px + bw, st_y + 2.0, pct_size, theme.text_primary);
@@ -2365,6 +2371,20 @@ impl DashboardRenderer {
         enc.encode(rgb.as_raw(), w, h, ColorType::Rgb)
             .context("JPEG 4:2:0 encoding failed")?;
         Ok((jpeg_bytes, w, h))
+    }
+
+    /// Encode canvas directly as upright JPEG (no 90° hardware rotation) for Web / MJPEG streaming.
+    pub fn encode_jpeg_for_web(&self, canvas: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
+        let img = DynamicImage::ImageRgba8(canvas.clone());
+        let w = img.width() as u16;
+        let h = img.height() as u16;
+        let rgb = img.to_rgb8();
+        let mut jpeg_bytes = Vec::with_capacity(64 * 1024);
+        let mut enc = Encoder::new(&mut jpeg_bytes, quality.clamp(35, 95));
+        enc.set_sampling_factor(SamplingFactor::F_2_2);
+        enc.encode(rgb.as_raw(), w, h, ColorType::Rgb)
+            .context("Web JPEG encoding failed")?;
+        Ok(jpeg_bytes)
     }
 
     fn font_for(&self, kind: FontKind) -> Option<&FontArc> {
