@@ -1,9 +1,9 @@
 {
   "app": {
-    "subtitle": "D69 Controller",
+    "subtitle": "Desk Display Controller",
     "status": {
       "connected": "Connected • {{frames}} frames",
-      "preview_mode": "Preview mode (no D69)",
+      "preview_mode": "Preview mode (no display)",
       "demo_badge": "DEMO DATA"
     },
     "save": {
@@ -46,7 +46,7 @@
   },
   "display": {
     "title": "Display & Live Preview",
-    "subtitle": "1:1 preview of the D69 panel with carousel and background.",
+    "subtitle": "1:1 live preview of your active display with carousel and background.",
     "live_badge": "LIVE: {{view}}",
     "next_dashboard": "Next view →",
     "initializing": "Initializing preview…",
@@ -61,8 +61,8 @@
     "wake_toggle": "Display awake",
     "wake_desc": "Turn panel backlight on or off",
     "orientation": "Orientation",
-    "landscape": "Landscape (1280×480)",
-    "portrait": "Portrait (480×1280)",
+    "landscape": "Landscape",
+    "portrait": "Portrait",
     "brightness": "Brightness %",
     "fps": "FPS",
     "jpeg_quality": "JPEG quality",
@@ -91,7 +91,7 @@
     "subtitle": "Startup, tray behavior, language and optional plugins.",
     "app_card": "App & Startup",
     "language_title": "Language",
-    "language_desc": "Applies to both the desktop UI and the D69 display",
+    "language_desc": "Applies to both the desktop UI and the display output",
     "autostart_title": "Start at login",
     "autostart_desc": "Launch MiraLite automatically when signing in",
     "start_minimized_title": "Start minimized in tray",
@@ -128,8 +128,8 @@
     "wow_browse": "Browse…",
     "wow_summary": "Status: {{source}} | Gold: {{gold}} | Free bags: {{free}}/{{total}}",
     "hardware_card": "Hardware & Config",
-    "rotate_title": "Rotate landscape 90° for 480×1280 panel",
-    "rotate_desc": "Match landscape dashboards to the native D69 panel orientation",
+    "rotate_title": "Rotate landscape 90° for native portrait panels",
+    "rotate_desc": "Match landscape dashboards to native portrait hardware panels (D69, Turing 8.8\")",
     "config_file_title": "Config file (auto-save enabled)"
   },
   "canvas": {
@@ -335,7 +335,7 @@
   },
   "themes": {
     "title": "Themes",
-    "subtitle": "Change the visual style of your D69 widgets — layout and data stay identical.",
+    "subtitle": "Change the visual style of your display widgets — layout and data stay identical.",
     "filter_all": "All",
     "filter_dark": "Dark",
     "filter_light": "Light",

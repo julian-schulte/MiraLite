@@ -2,7 +2,7 @@
 name = "miralite"
 version = "0.1.0"
 edition = "2021"
-description = "MiraLite — Ultra-lightweight cross-platform Rust controller for Mirabox D69/D69SE USB-HID desk displays"
+description = "MiraLite — Ultra-lightweight cross-platform Rust desk display controller (Mirabox D69, Turing Smart Screen, HDMI monitors & tablets)"
 license = "MIT"
 
 [dependencies]

@@ -1,6 +1,6 @@
 # MiraLite
 
-**The ultra-lightweight, native Rust replacement for `MiraBox Craft` on the Mirabox D69 / D69SE USB-HID desk display (`480×1280` / `1280×480`).**
+**The ultra-lightweight, native Rust Desk Display Controller for Mirabox D69 / D69SE, Turing Smart Screen (3.5" & 8.8"), HDMI mini-monitors, and Browser / Tablet displays.**
 
 > **~12 MB native binary** instead of ~1.5 GB of Chromium / QtWebEngine bloat.  
 > No Electron. No Node.js. No virtual display driver (`MiraboxVDD`). No cloud account or telemetry.
@@ -15,22 +15,23 @@
 | Driver | Custom virtual display driver (`MiraboxVDD`) | **Driverless** standard USB-HID (`hidapi`) |
 | Platforms | Windows | **Windows & macOS** |
 | Privacy | Cloud & bundled runtimes | **100% local** (only optional Open-Meteo weather) |
-| Live Preview | Requires hardware | Works **with or without** a connected D69 (+ Demo Mode) |
+| Live Preview | Requires hardware | Works **with or without** hardware (+ Demo Mode, HDMI window & Web stream) |
 
 ---
 
 ## Features
 
-- **Display Themes & Public Theme Registry** — Switch the visual style of all D69 widgets per profile from the **Themes** tab (colors, frame geometry, progress bars, indicators, typography, and density) while keeping every layout and widget intact. Ships **8 curated UI/UX themes** via [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) (**Tech Noir**, **RYZONE Original**, **Liquid Metal**, **Bold Minimal**, **Nordic Slate**, **Amber Cockpit**, **Swiss Editorial**, **Cobalt Glass**) plus the [`miralite-theme-creator`](https://agytmpl.ryzone.de/skills/miralite-theme-creator) AI skill for authoring custom themes.
+- **Multi-Display Architecture** — Switch target displays per profile from the top bar or Display panel: **Mirabox D69 / D69SE** (USB-HID), **Turing Smart Screen 3.5" & 8.8"** (USB-Serial RGB565), **HDMI / Secondary Monitor** (native borderless display window with drag-to-move & fullscreen), and **Browser / Tablet** (local MJPEG live stream with opt-in LAN access).
+- **Display Themes & Public Theme Registry** — Switch the visual style of all display widgets per profile from the **Themes** tab (colors, frame geometry, progress bars, indicators, typography, and density) while keeping every layout and widget intact. Ships **8 curated UI/UX themes** via [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) (**Tech Noir**, **RYZONE Original**, **Liquid Metal**, **Bold Minimal**, **Nordic Slate**, **Amber Cockpit**, **Swiss Editorial**, **Cobalt Glass**) plus the [`miralite-theme-creator`](https://agytmpl.ryzone.de/skills/miralite-theme-creator) AI skill for authoring custom themes.
 - **Widget Library & Public Plugin Registry** — Browse, search, filter, inspect (icon, short & full description, interactive screenshot gallery), install, and uninstall widgets directly from the public [**MiraLite-Plugins**](https://github.com/julian-schulte/MiraLite-Plugins) repository with offline caching, HTTPS allowlist verification, and size-bounded downloads.
 - **Profiles (Accounts)** — Save independent settings, installed widgets, and custom dashboards per profile and switch in one click from the bottom-left profile dock. Customize each profile with its own name, **16 geometric vector icons**, background color, and icon color.
-- **Interactive Live-Preview Grid Editor** — Smartphone-homescreen-style drag & drop editor directly on the live D69 preview (`12×4` landscape / `4×12` portrait) with edge & corner resize handles, collision detection, `Ctrl+Z` undo, and a context-switching right sidebar (installed Widget Library with mini-previews ↔ live Widget Settings inspector).
+- **Interactive Live-Preview Grid Editor** — Smartphone-homescreen-style drag & drop editor directly on the live display preview (`12×4` landscape / `4×12` portrait) with edge & corner resize handles, collision detection, `Ctrl+Z` undo, and a context-switching right sidebar (installed Widget Library with mini-previews ↔ live Widget Settings inspector).
 - **Prebuilt & Custom Pages + Carousel** — 6 editable prebuilt pages (*Overview*, *Clock & Weather*, *System*, *Bambu Lab*, *Media*, *WoW*) plus unlimited custom pages (`+ New Page`, inline rename, reset/delete, and per-page carousel selection).
 - **Image / GIF Widget** — Drop static photos (`PNG`/`JPG`/`WebP`/`BMP`) or animated `GIF`s into any grid cell with *Cover* or *Contain* scaling.
 - **Tech Noir Hardware Design** — High-contrast obsidian OLED aesthetic with 1px hairline grids, bundled open-source fonts (*Space Grotesk* + *JetBrains Mono* for jitter-free tabular numerals), segmented LED/LCD meters, and a live CPU oscilloscope trace.
 - **Direct USB-HID Protocol** (`VID 0x2100`, `PID 0x0027`) — Reverse-engineered `DRA` 4:2:0 JPEG streaming, brightness control, wake/sleep, automatic 90° rotation, and 5 s keepalive heartbeat (see [PROTOCOL.md](PROTOCOL.md)).
 - **Clean Desktop Controller & Settings Menu** — Streamlined left sidebar (*Display & Preview*, *Widget Library*, *Themes*, and bottom-docked *Settings* + *Profile Switcher*), debounced auto-save, live OS **Autostart** (Windows Registry / macOS LaunchAgent), **Start minimized in tray** (`--minimized`), **Close-to-tray** & **Minimize-to-tray**, plus **Developer Options → Demo Mode** for hardware-free previewing.
-- **Multilingual (`i18next`-compatible JSON)** — Crisp English defaults (`locales/en.json`) and complete German translation (`locales/de.json`) with live switching across the desktop UI, D69 display, and system tray menu.
+- **Multilingual (`i18next`-compatible JSON)** — Crisp English defaults (`locales/en.json`) and complete German translation (`locales/de.json`) with live switching across the desktop UI, display canvas, and system tray menu.
 - **Custom Backgrounds & Animated GIFs** — PNG, JPG, WebP, BMP, and animated GIFs with cover-fit scaling and adjustable dim overlay.
 - **Core Widgets** — Local clock & date, free Open-Meteo weather (no API key), CPU/RAM/network + optional NVIDIA GPU (`nvidia-smi`), and Now Playing media (Windows SMTC / macOS Spotify & Music).
 - **Optional Plugins (toggleable in Settings):**

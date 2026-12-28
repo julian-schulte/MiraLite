@@ -1,9 +1,9 @@
 {
   "app": {
-    "subtitle": "D69 Controller",
+    "subtitle": "Desk-Display-Controller",
     "status": {
       "connected": "Verbunden • {{frames}} Frames",
-      "preview_mode": "Vorschau-Modus (kein D69)",
+      "preview_mode": "Vorschau-Modus (kein Display)",
       "demo_badge": "DEMO-DATEN"
     },
     "save": {
@@ -46,7 +46,7 @@
   },
   "display": {
     "title": "Display & Live-Vorschau",
-    "subtitle": "1:1-Vorschau des D69-Panels inkl. Karussell und Hintergrund.",
+    "subtitle": "1:1-Vorschau deines aktiven Displays inkl. Karussell und Hintergrund.",
     "live_badge": "LIVE: {{view}}",
     "next_dashboard": "Nächste Ansicht →",
     "initializing": "Initialisiere Vorschau…",
@@ -61,8 +61,8 @@
     "wake_toggle": "Display aktiv",
     "wake_desc": "Schaltet die Hintergrundbeleuchtung ein oder aus",
     "orientation": "Ausrichtung",
-    "landscape": "Quer (1280×480)",
-    "portrait": "Hoch (480×1280)",
+    "landscape": "Querformat",
+    "portrait": "Hochformat",
     "brightness": "Helligkeit %",
     "fps": "FPS",
     "jpeg_quality": "JPEG-Qualität",
@@ -91,7 +91,7 @@
     "subtitle": "Systemstart, Tray-Verhalten, Sprache und optionale Plugins.",
     "app_card": "App & Systemstart",
     "language_title": "Sprache",
-    "language_desc": "Gilt für die Desktop-App und das D69-Display",
+    "language_desc": "Gilt für die Desktop-App und die Display-Ausgabe",
     "autostart_title": "Mit dem System starten",
     "autostart_desc": "Startet MiraLite automatisch nach der Anmeldung",
     "start_minimized_title": "Minimiert im Infobereich starten",
@@ -128,8 +128,8 @@
     "wow_browse": "Durchsuchen…",
     "wow_summary": "Status: {{source}} | Gold: {{gold}} | Taschen frei: {{free}}/{{total}}",
     "hardware_card": "Hardware & Konfiguration",
-    "rotate_title": "Querformat 90° für 480×1280 Panel drehen",
-    "rotate_desc": "Passt Querformat-Dashboards an die native D69-Ausrichtung an",
+    "rotate_title": "Querformat 90° für Hochkant-Panels drehen",
+    "rotate_desc": "Passt Querformat-Dashboards an nativ hochkant verbaute Panels an (D69, Turing 8,8\")",
     "config_file_title": "Konfigurationsdatei (Auto-Save aktiv)"
   },
   "canvas": {
@@ -335,7 +335,7 @@
   },
   "themes": {
     "title": "Themes",
-    "subtitle": "Ändere den visuellen Stil deiner D69-Widgets — Layout und Daten bleiben unverändert.",
+    "subtitle": "Ändere den visuellen Stil deiner Display-Widgets — Layout und Daten bleiben unverändert.",
     "filter_all": "Alle",
     "filter_dark": "Dunkel",
     "filter_light": "Hell",
