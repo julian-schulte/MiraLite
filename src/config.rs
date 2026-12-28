@@ -756,7 +756,8 @@ impl AppConfig {
             self.plugins_initialized = true;
         }
         self.device.brightness = self.device.brightness.min(100);
-        self.device.fps = self.device.fps.clamp(1, 10);
+        let max_fps = self.device.model.profile().max_fps;
+        self.device.fps = self.device.fps.clamp(1, max_fps);
         self.device.jpeg_quality = self.device.jpeg_quality.clamp(30, 95);
         self.background.dim_opacity = self.background.dim_opacity.clamp(0.0, 0.95);
         self.weather.refresh_minutes = self.weather.refresh_minutes.max(5);

@@ -718,8 +718,18 @@ impl eframe::App for MiraApp {
             }
         }
 
-        // Repaint faster while dragging widgets; calm 300ms cadence otherwise
-        let repaint_ms = if self.drag_state.is_some() { 16 } else { 300 };
+        // Match UI repaint rate to drag state, open HDMI monitor window, or live preview FPS
+        let max_fps = self.config.device.model.profile().max_fps;
+        let eff_fps = self.config.device.fps.clamp(1, max_fps);
+        let monitor_live = self.config.device.model == DisplayModel::MonitorWindow
+            && self.config.device.monitor_window_open;
+        let repaint_ms = if self.drag_state.is_some() {
+            16
+        } else if monitor_live || (self.active_tab == NavTab::Display && eff_fps > 3) {
+            (1000 / u64::from(eff_fps)).clamp(16, 300)
+        } else {
+            300
+        };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         if let Ok(guard) = self.preview.lock() {
@@ -2507,7 +2517,7 @@ impl MiraApp {
                 }
                 changed |= ui
                     .add(
-                        egui::Slider::new(&mut self.config.device.fps, 1..=10)
+                        egui::Slider::new(&mut self.config.device.fps, 1..=profile.max_fps)
                             .text(i18n::t(lang, "display.fps")),
                     )
                     .changed();
@@ -5459,7 +5469,8 @@ impl MiraApp {
 }
 
 fn inner_grid_rect(preview_rect: egui::Rect, cw: u32, ch: u32) -> egui::Rect {
-    let m = if cw <= 600 || ch <= 360 { 4.0 } else { 10.0 };
+    let dpi = ((cw.max(ch) as f32 / 1280.0).min(cw.min(ch) as f32 / 720.0)).clamp(1.0, 3.0);
+    let m = if cw <= 600 || ch <= 360 { 4.0 } else { 10.0 * dpi };
     let mx = preview_rect.width() * (m / cw.max(1) as f32);
     let my = preview_rect.height() * (m / ch.max(1) as f32);
     egui::Rect::from_min_max(

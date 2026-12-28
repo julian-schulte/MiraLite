@@ -425,6 +425,7 @@ fn render_and_send_loop(
     let mut last_carousel_switch = Instant::now();
     let mut last_skip_seen = carousel_skip.load(Ordering::Relaxed);
     let mut last_hid_push = Instant::now() - Duration::from_secs(10);
+    let mut last_web_idle_encode = Instant::now() - Duration::from_secs(10);
 
     loop {
         let mut cfg = cfg_rx.borrow().clone();
@@ -534,9 +535,14 @@ fn render_and_send_loop(
 
         match cfg.device.model {
             DisplayModel::WebDisplay => {
-                if let Ok(jpeg) = renderer.encode_jpeg_for_web(&canvas, cfg.device.jpeg_quality) {
-                    let _ = web_frame_tx.send(Arc::new(jpeg));
-                    frames_sent += 1;
+                let viewers_now = web_status.lock().map(|s| s.viewers).unwrap_or(0);
+                // Encode every frame while viewers are connected, or once per second for /frame.jpg snapshots
+                if viewers_now > 0 || last_web_idle_encode.elapsed() >= Duration::from_secs(1) {
+                    last_web_idle_encode = Instant::now();
+                    if let Ok(jpeg) = renderer.encode_jpeg_for_web(&canvas, cfg.device.jpeg_quality) {
+                        let _ = web_frame_tx.send(Arc::new(jpeg));
+                        frames_sent += 1;
+                    }
                 }
                 if let (Ok(mut st), Ok(wst)) = (status.lock(), web_status.lock()) {
                     st.connected = wst.running;
@@ -622,8 +628,9 @@ fn render_and_send_loop(
                         }
                     }
 
+                    let max_fps = cfg.device.model.profile().max_fps;
                     let hid_interval =
-                        Duration::from_millis(1000 / u64::from(cfg.device.fps.clamp(1, 10)));
+                        Duration::from_millis((1000 / u64::from(cfg.device.fps.clamp(1, max_fps))).max(16));
                     if failed.is_none()
                         && cfg.device.screen_on
                         && last_hid_push.elapsed() >= hid_interval
@@ -659,7 +666,9 @@ fn render_and_send_loop(
             }
         }
 
-        let interval_ms = 1000 / u64::from(cfg.device.fps.clamp(1, 10));
+        let max_fps = cfg.device.model.profile().max_fps;
+        let eff_fps = cfg.device.fps.clamp(1, max_fps);
+        let interval_ms = (1000 / u64::from(eff_fps)).max(16);
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }
@@ -1064,6 +1073,8 @@ fn run_render_display_previews(cfg: &AppConfig, out_dir: &str) -> Result<()> {
         ("turing35_480x320", DisplayModel::Turing35, DisplayResolutionPreset::Hd1280x720),
         ("turing88_1920x480", DisplayModel::Turing88, DisplayResolutionPreset::Ultrawide1920x480),
         ("web_1280x720", DisplayModel::WebDisplay, DisplayResolutionPreset::Hd1280x720),
+        ("hdmi_1920x1080", DisplayModel::MonitorWindow, DisplayResolutionPreset::Fhd1920x1080),
+        ("hdmi_2560x1440", DisplayModel::MonitorWindow, DisplayResolutionPreset::Qhd2560x1440),
     ];
 
     for (name, model, preset) in targets {

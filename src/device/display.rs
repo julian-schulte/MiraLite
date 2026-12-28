@@ -35,6 +35,7 @@ impl DisplayModel {
                 short_name: "D69 / D69SE",
                 transport: "USB-HID",
                 default_landscape: (1280, 480),
+                max_fps: 10,
                 supports_brightness: true,
                 supports_sleep: true,
                 supports_serial_port: false,
@@ -45,6 +46,7 @@ impl DisplayModel {
                 short_name: "Turing 3.5\"",
                 transport: "USB-Serial",
                 default_landscape: (480, 320),
+                max_fps: 10,
                 supports_brightness: true,
                 supports_sleep: true,
                 supports_serial_port: true,
@@ -55,6 +57,7 @@ impl DisplayModel {
                 short_name: "Turing 8.8\"",
                 transport: "USB-Serial",
                 default_landscape: (1920, 480),
+                max_fps: 10,
                 supports_brightness: true,
                 supports_sleep: true,
                 supports_serial_port: true,
@@ -65,6 +68,7 @@ impl DisplayModel {
                 short_name: "HDMI / Monitor",
                 transport: "Display Window",
                 default_landscape: (1280, 720),
+                max_fps: 60,
                 supports_brightness: false,
                 supports_sleep: false,
                 supports_serial_port: false,
@@ -75,6 +79,7 @@ impl DisplayModel {
                 short_name: "Browser / Tablet",
                 transport: "HTTP / MJPEG",
                 default_landscape: (1280, 720),
+                max_fps: 30,
                 supports_brightness: false,
                 supports_sleep: false,
                 supports_serial_port: false,
@@ -122,36 +127,48 @@ impl DisplayModel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayResolutionPreset {
+    Panel800x480,
+    Bar1280x480,
+    Ultrawide1920x480,
     #[default]
     Hd1280x720,
-    Bar1280x480,
-    Panel800x480,
-    Ultrawide1920x480,
+    Fhd1920x1080,
+    Qhd2560x1440,
+    Uhd3840x2160,
 }
 
 impl DisplayResolutionPreset {
-    pub const ALL: [DisplayResolutionPreset; 4] = [
-        DisplayResolutionPreset::Hd1280x720,
-        DisplayResolutionPreset::Bar1280x480,
+    pub const ALL: [DisplayResolutionPreset; 7] = [
         DisplayResolutionPreset::Panel800x480,
+        DisplayResolutionPreset::Bar1280x480,
         DisplayResolutionPreset::Ultrawide1920x480,
+        DisplayResolutionPreset::Hd1280x720,
+        DisplayResolutionPreset::Fhd1920x1080,
+        DisplayResolutionPreset::Qhd2560x1440,
+        DisplayResolutionPreset::Uhd3840x2160,
     ];
 
     pub fn landscape_size(self) -> (u32, u32) {
         match self {
-            DisplayResolutionPreset::Hd1280x720 => (1280, 720),
-            DisplayResolutionPreset::Bar1280x480 => (1280, 480),
             DisplayResolutionPreset::Panel800x480 => (800, 480),
+            DisplayResolutionPreset::Bar1280x480 => (1280, 480),
             DisplayResolutionPreset::Ultrawide1920x480 => (1920, 480),
+            DisplayResolutionPreset::Hd1280x720 => (1280, 720),
+            DisplayResolutionPreset::Fhd1920x1080 => (1920, 1080),
+            DisplayResolutionPreset::Qhd2560x1440 => (2560, 1440),
+            DisplayResolutionPreset::Uhd3840x2160 => (3840, 2160),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            DisplayResolutionPreset::Hd1280x720 => "1280 × 720 (16:9 HD / Tablet)",
-            DisplayResolutionPreset::Bar1280x480 => "1280 × 480 (D69 Bar)",
             DisplayResolutionPreset::Panel800x480 => "800 × 480 (5\" / 7\" HDMI)",
+            DisplayResolutionPreset::Bar1280x480 => "1280 × 480 (D69 Bar)",
             DisplayResolutionPreset::Ultrawide1920x480 => "1920 × 480 (8.8\" Ultrawide)",
+            DisplayResolutionPreset::Hd1280x720 => "1280 × 720 (720p HD)",
+            DisplayResolutionPreset::Fhd1920x1080 => "1920 × 1080 (1080p Full HD)",
+            DisplayResolutionPreset::Qhd2560x1440 => "2560 × 1440 (1440p QHD)",
+            DisplayResolutionPreset::Uhd3840x2160 => "3840 × 2160 (4K UHD)",
         }
     }
 }
@@ -163,6 +180,7 @@ pub struct DisplayProfile {
     pub short_name: &'static str,
     pub transport: &'static str,
     pub default_landscape: (u32, u32),
+    pub max_fps: u8,
     pub supports_brightness: bool,
     pub supports_sleep: bool,
     pub supports_serial_port: bool,
@@ -208,5 +226,20 @@ mod tests {
             DisplayModel::Turing88.canvas_size(Orientation::Landscape, DisplayResolutionPreset::Hd1280x720),
             (1920, 480)
         );
+        assert_eq!(
+            DisplayModel::MonitorWindow.canvas_size(Orientation::Landscape, DisplayResolutionPreset::Fhd1920x1080),
+            (1920, 1080)
+        );
+        assert_eq!(
+            DisplayModel::WebDisplay.canvas_size(Orientation::Landscape, DisplayResolutionPreset::Qhd2560x1440),
+            (2560, 1440)
+        );
+        assert_eq!(
+            DisplayModel::MonitorWindow.canvas_size(Orientation::Landscape, DisplayResolutionPreset::Uhd3840x2160),
+            (3840, 2160)
+        );
+        assert_eq!(DisplayModel::MonitorWindow.profile().max_fps, 60);
+        assert_eq!(DisplayModel::WebDisplay.profile().max_fps, 30);
+        assert_eq!(DisplayModel::MiraboxD69.profile().max_fps, 10);
     }
 }
