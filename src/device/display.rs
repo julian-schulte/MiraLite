@@ -68,7 +68,7 @@ impl DisplayModel {
                 short_name: "HDMI / Monitor",
                 transport: "Display Window",
                 default_landscape: (1280, 720),
-                max_fps: 60,
+                max_fps: 30,
                 supports_brightness: false,
                 supports_sleep: false,
                 supports_serial_port: false,
@@ -238,7 +238,7 @@ mod tests {
             DisplayModel::MonitorWindow.canvas_size(Orientation::Landscape, DisplayResolutionPreset::Uhd3840x2160),
             (3840, 2160)
         );
-        assert_eq!(DisplayModel::MonitorWindow.profile().max_fps, 60);
+        assert_eq!(DisplayModel::MonitorWindow.profile().max_fps, 30);
         assert_eq!(DisplayModel::WebDisplay.profile().max_fps, 30);
         assert_eq!(DisplayModel::MiraboxD69.profile().max_fps, 10);
     }

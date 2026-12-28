@@ -246,7 +246,8 @@ pub struct MiraApp {
     profile_editor: Option<ProfileEditorDraft>,
     config: AppConfig,
     config_tx: watch::Sender<AppConfig>,
-    preview: Arc<Mutex<Option<RgbaImage>>>,
+    preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>>,
+    last_preview_gen: u64,
     preview_tex: Option<egui::TextureHandle>,
     status: Arc<Mutex<ConnectionStatus>>,
     weather: watch::Receiver<WeatherState>,
@@ -290,7 +291,7 @@ impl MiraApp {
         profile_store: ProfileStore,
         config: AppConfig,
         config_tx: watch::Sender<AppConfig>,
-        preview: Arc<Mutex<Option<RgbaImage>>>,
+        preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>>,
         status: Arc<Mutex<ConnectionStatus>>,
         web_status: Arc<Mutex<WebServerStatus>>,
         weather: watch::Receiver<WeatherState>,
@@ -310,6 +311,7 @@ impl MiraApp {
             config,
             config_tx,
             preview,
+            last_preview_gen: 0,
             preview_tex: None,
             status,
             weather,
@@ -718,7 +720,7 @@ impl eframe::App for MiraApp {
             }
         }
 
-        // Match UI repaint rate to drag state, open HDMI monitor window, or live preview FPS
+        // Match UI repaint rate to drag state, open HDMI monitor window, or live preview FPS (30 FPS max)
         let max_fps = self.config.device.model.profile().max_fps;
         let eff_fps = self.config.device.fps.clamp(1, max_fps);
         let monitor_live = self.config.device.model == DisplayModel::MonitorWindow
@@ -726,25 +728,33 @@ impl eframe::App for MiraApp {
         let repaint_ms = if self.drag_state.is_some() {
             16
         } else if monitor_live || (self.active_tab == NavTab::Display && eff_fps > 3) {
-            (1000 / u64::from(eff_fps)).clamp(16, 300)
+            (1000 / u64::from(eff_fps)).clamp(33, 300)
         } else {
             300
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
-        if let Ok(guard) = self.preview.lock() {
-            if let Some(img) = guard.as_ref() {
-                let size = [img.width() as usize, img.height() as usize];
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                match &mut self.preview_tex {
-                    Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.preview_tex = Some(ctx.load_texture(
-                            "d69_preview",
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
+        // Only upload preview texture to GPU when the render thread actually produced a newer frame
+        let next_frame = self.preview.lock().ok().and_then(|guard| {
+            let (gen, img) = guard.as_ref()?;
+            if *gen != self.last_preview_gen {
+                Some((*gen, Arc::clone(img)))
+            } else {
+                None
+            }
+        });
+        if let Some((gen, img)) = next_frame {
+            self.last_preview_gen = gen;
+            let size = [img.width() as usize, img.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+            match &mut self.preview_tex {
+                Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.preview_tex = Some(ctx.load_texture(
+                        "d69_preview",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
                 }
             }
         }

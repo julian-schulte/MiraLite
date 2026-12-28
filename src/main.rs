@@ -102,7 +102,7 @@ fn main() -> Result<()> {
         ..Default::default()
     });
     let (wow_tx, wow_rx) = watch::channel(WowState::default());
-    let preview: Arc<Mutex<Option<RgbaImage>>> = Arc::new(Mutex::new(None));
+    let preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>> = Arc::new(Mutex::new(None));
     let status: Arc<Mutex<ConnectionStatus>> = Arc::new(Mutex::new(ConnectionStatus::default()));
     let web_status: Arc<Mutex<WebServerStatus>> = Arc::new(Mutex::new(WebServerStatus::default()));
     let (web_frame_tx, web_frame_rx) = watch::channel(Arc::new(Vec::<u8>::new()));
@@ -399,12 +399,12 @@ fn build_demo_snapshot(cfg: &AppConfig, mut sysmon: plugins::sysmon::SysmonState
 
 #[allow(clippy::too_many_arguments)]
 fn render_and_send_loop(
-    cfg_rx: watch::Receiver<AppConfig>,
-    weather_rx: watch::Receiver<WeatherState>,
-    media_rx: watch::Receiver<MediaState>,
-    bambu_rx: watch::Receiver<BambuState>,
-    wow_rx: watch::Receiver<WowState>,
-    preview: Arc<Mutex<Option<RgbaImage>>>,
+    mut cfg_rx: watch::Receiver<AppConfig>,
+    mut weather_rx: watch::Receiver<WeatherState>,
+    mut media_rx: watch::Receiver<MediaState>,
+    mut bambu_rx: watch::Receiver<BambuState>,
+    mut wow_rx: watch::Receiver<WowState>,
+    preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>>,
     status: Arc<Mutex<ConnectionStatus>>,
     web_frame_tx: watch::Sender<Arc<Vec<u8>>>,
     web_status: Arc<Mutex<WebServerStatus>>,
@@ -421,6 +421,13 @@ fn render_and_send_loop(
     let mut last_brightness: Option<u8> = None;
     let mut last_screen_on: Option<bool> = None;
     let mut frames_sent: u64 = 0;
+    let mut preview_gen: u64 = 0;
+    let mut last_canvas: Option<Arc<RgbaImage>> = None;
+    let mut last_page_id: u64 = u64::MAX;
+    let mut last_indicator: Option<(usize, usize)> = None;
+    let mut last_clock_sec = String::new();
+    let mut last_bg_frame_idx: usize = usize::MAX;
+    let mut last_widget_anim_sig: Vec<(u64, usize)> = Vec::new();
     let mut carousel_index: usize = 0;
     let mut last_carousel_switch = Instant::now();
     let mut last_skip_seen = carousel_skip.load(Ordering::Relaxed);
@@ -428,7 +435,8 @@ fn render_and_send_loop(
     let mut last_web_idle_encode = Instant::now() - Duration::from_secs(10);
 
     loop {
-        let mut cfg = cfg_rx.borrow().clone();
+        let cfg_changed = cfg_rx.has_changed().unwrap_or(false);
+        let mut cfg = cfg_rx.borrow_and_update().clone();
         cfg.editor.ensure_pages(cfg.bambulab.enabled);
         let (cw, ch) = cfg.device.canvas_size();
         bg.ensure_loaded(cfg.background.image_path.as_deref(), cw, ch);
@@ -474,6 +482,7 @@ fn render_and_send_loop(
         // Resolve static images and animated GIF frames for all Image widgets on this page
         let mut widget_frames = std::collections::HashMap::new();
         let mut used_keys = std::collections::HashSet::new();
+        let mut widget_anim_sig: Vec<(u64, usize)> = Vec::new();
         let (cols, rows) = editor::grid_dims(cfg.device.orientation);
         let cell_w = (cw as f32 - 20.0) / cols as f32;
         let cell_h = (ch as f32 - 20.0) / rows as f32;
@@ -483,9 +492,10 @@ fn render_and_send_loop(
                     let iw = ((inst.w as f32 * cell_w).round() as u32).saturating_sub(2).max(1);
                     let ih = ((inst.h as f32 * cell_h).round() as u32).saturating_sub(2).max(1);
                     let contain = inst.image_fit == ImageFit::Contain;
-                    if let Some(frame) =
+                    if let Some((frame, fidx)) =
                         widget_images.resolve_frame(path, iw, ih, contain, &mut used_keys)
                     {
+                        widget_anim_sig.push((inst.id, fidx));
                         widget_frames.insert(inst.id, frame);
                     }
                 }
@@ -493,30 +503,64 @@ fn render_and_send_loop(
         }
         widget_images.retain_only(&used_keys);
 
-        let snap = if cfg.general.demo_mode {
-            build_demo_snapshot(&cfg, sysmon.sample())
-        } else {
-            DashboardSnapshot {
-                clock: ClockState::now(),
-                sysmon: sysmon.sample(),
-                weather: weather_rx.borrow().clone(),
-                media: media_rx.borrow().clone(),
-                bambulab: bambu_rx.borrow().clone(),
-                wow: wow_rx.borrow().clone(),
-            }
-        };
+        let _ = bg.current_frame();
+        let bg_frame_idx = bg.current_frame_index();
+        let (sysmon_state, sysmon_refreshed) = sysmon.sample_throttled();
+        let clock_now = ClockState::now();
+        let weather_changed = weather_rx.has_changed().unwrap_or(false);
+        let media_changed = media_rx.has_changed().unwrap_or(false);
+        let bambu_changed = bambu_rx.has_changed().unwrap_or(false);
+        let wow_changed = wow_rx.has_changed().unwrap_or(false);
 
-        let canvas = renderer.render_page(
-            &cfg,
-            &snap,
-            bg.current_frame(),
-            &page_to_render,
-            &widget_frames,
-            indicator,
-        );
-        if let Ok(mut guard) = preview.lock() {
-            *guard = Some(canvas.clone());
-        }
+        let needs_render = last_canvas.is_none()
+            || cfg_changed
+            || sysmon_refreshed
+            || weather_changed
+            || media_changed
+            || bambu_changed
+            || wow_changed
+            || page_to_render.id != last_page_id
+            || indicator != last_indicator
+            || clock_now.seconds_str != last_clock_sec
+            || bg_frame_idx != last_bg_frame_idx
+            || widget_anim_sig != last_widget_anim_sig;
+
+        let canvas = if needs_render {
+            let snap = if cfg.general.demo_mode {
+                build_demo_snapshot(&cfg, sysmon_state)
+            } else {
+                DashboardSnapshot {
+                    clock: clock_now.clone(),
+                    sysmon: sysmon_state,
+                    weather: weather_rx.borrow_and_update().clone(),
+                    media: media_rx.borrow_and_update().clone(),
+                    bambulab: bambu_rx.borrow_and_update().clone(),
+                    wow: wow_rx.borrow_and_update().clone(),
+                }
+            };
+
+            let rendered = Arc::new(renderer.render_page(
+                &cfg,
+                &snap,
+                bg.current_frame(),
+                &page_to_render,
+                &widget_frames,
+                indicator,
+            ));
+            preview_gen = preview_gen.wrapping_add(1);
+            if let Ok(mut guard) = preview.lock() {
+                *guard = Some((preview_gen, Arc::clone(&rendered)));
+            }
+            last_page_id = page_to_render.id;
+            last_indicator = indicator;
+            last_clock_sec = clock_now.seconds_str;
+            last_bg_frame_idx = bg_frame_idx;
+            last_widget_anim_sig = widget_anim_sig;
+            last_canvas = Some(Arc::clone(&rendered));
+            rendered
+        } else {
+            Arc::clone(last_canvas.as_ref().expect("last_canvas initialized"))
+        };
 
         // Drop active hardware handle immediately if display model / port / VID / PID changed
         let desired_key = (
@@ -536,8 +580,10 @@ fn render_and_send_loop(
         match cfg.device.model {
             DisplayModel::WebDisplay => {
                 let viewers_now = web_status.lock().map(|s| s.viewers).unwrap_or(0);
-                // Encode every frame while viewers are connected, or once per second for /frame.jpg snapshots
-                if viewers_now > 0 || last_web_idle_encode.elapsed() >= Duration::from_secs(1) {
+                // Re-encode JPEG only when a new visual frame was rendered
+                if needs_render
+                    && (viewers_now > 0 || last_web_idle_encode.elapsed() >= Duration::from_secs(1))
+                {
                     last_web_idle_encode = Instant::now();
                     if let Ok(jpeg) = renderer.encode_jpeg_for_web(&canvas, cfg.device.jpeg_quality) {
                         let _ = web_frame_tx.send(Arc::new(jpeg));
@@ -557,7 +603,7 @@ fn render_and_send_loop(
                 }
             }
             DisplayModel::MonitorWindow => {
-                if cfg.device.monitor_window_open {
+                if needs_render && cfg.device.monitor_window_open {
                     frames_sent += 1;
                 }
                 if let Ok(mut st) = status.lock() {
@@ -668,7 +714,7 @@ fn render_and_send_loop(
 
         let max_fps = cfg.device.model.profile().max_fps;
         let eff_fps = cfg.device.fps.clamp(1, max_fps);
-        let interval_ms = (1000 / u64::from(eff_fps)).max(16);
+        let interval_ms = (1000 / u64::from(eff_fps)).clamp(33, 50);
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }

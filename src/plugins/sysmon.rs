@@ -21,8 +21,11 @@ pub struct SysmonCollector {
     networks: Networks,
     components: Components,
     last_sample: Instant,
+    last_components_poll: Instant,
     last_gpu_poll: Instant,
+    cached_cpu_temp: Option<f32>,
     cached_gpu: (Option<f32>, Option<f32>),
+    cached_state: Option<SysmonState>,
     cpu_history: Vec<f32>,
 }
 
@@ -37,11 +40,26 @@ impl SysmonCollector {
             sys,
             networks,
             components,
-            last_sample: Instant::now(),
+            last_sample: Instant::now() - Duration::from_secs(2),
+            last_components_poll: Instant::now() - Duration::from_secs(10),
             last_gpu_poll: Instant::now() - Duration::from_secs(10),
+            cached_cpu_temp: None,
             cached_gpu: (None, None),
+            cached_state: None,
             cpu_history: Vec::with_capacity(48),
         }
+    }
+
+    /// Returns `(state, refreshed)` throttled to 1 Hz so high-FPS render loops never hammer OS sensors.
+    pub fn sample_throttled(&mut self) -> (SysmonState, bool) {
+        if let Some(ref cached) = self.cached_state {
+            if self.last_sample.elapsed() < Duration::from_secs(1) {
+                return (cached.clone(), false);
+            }
+        }
+        let fresh = self.sample();
+        self.cached_state = Some(fresh.clone());
+        (fresh, true)
     }
 
     pub fn sample(&mut self) -> SysmonState {
@@ -51,7 +69,24 @@ impl SysmonCollector {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.networks.refresh();
-        self.components.refresh();
+
+        if self.last_components_poll.elapsed() >= Duration::from_secs(2) {
+            self.components.refresh();
+            self.cached_cpu_temp = self
+                .components
+                .iter()
+                .find(|c| {
+                    let l = c.label().to_lowercase();
+                    l.contains("cpu")
+                        || l.contains("package")
+                        || l.contains("tctl")
+                        || l.contains("core")
+                })
+                .map(|c| c.temperature())
+                .filter(|t| *t > 1.0 && *t < 130.0);
+            self.last_components_poll = Instant::now();
+        }
+        let cpu_temp = self.cached_cpu_temp;
 
         let cpu_usage = self.sys.global_cpu_usage();
         let ram_total = self.sys.total_memory() as f64;
@@ -72,16 +107,6 @@ impl SysmonCollector {
         }
         let net_down_kbps = (rx_bytes as f32 / 1024.0) / elapsed;
         let net_up_kbps = (tx_bytes as f32 / 1024.0) / elapsed;
-
-        let cpu_temp = self
-            .components
-            .iter()
-            .find(|c| {
-                let l = c.label().to_lowercase();
-                l.contains("cpu") || l.contains("package") || l.contains("tctl") || l.contains("core")
-            })
-            .map(|c| c.temperature())
-            .filter(|t| *t > 1.0 && *t < 130.0);
 
         if self.last_gpu_poll.elapsed() >= Duration::from_secs(3) {
             self.cached_gpu = query_nvidia_gpu();
