@@ -11,7 +11,7 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::{Context, Result};
 use image::{DynamicImage, RgbaImage};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use tiny_skia::{
@@ -113,6 +113,11 @@ fn value_font_for(theme: &ThemeStyle) -> FontKind {
     }
 }
 
+struct CachedBackdrop {
+    key: (u32, u32, [u8; 3], FrameStyle),
+    rgba: Vec<u8>,
+}
+
 pub struct DashboardRenderer {
     sans: Option<FontArc>,
     inter: Option<FontArc>,
@@ -120,6 +125,7 @@ pub struct DashboardRenderer {
     ryzone: Option<FontArc>,
     liquid: Option<FontArc>,
     bold: Option<FontArc>,
+    backdrop_cache: RefCell<Option<CachedBackdrop>>,
 }
 
 impl Default for DashboardRenderer {
@@ -158,6 +164,7 @@ impl DashboardRenderer {
             ryzone,
             liquid,
             bold,
+            backdrop_cache: RefCell::new(None),
         }
     }
 
@@ -233,9 +240,22 @@ impl DashboardRenderer {
                 Color::from_rgba8(theme.void_bg[0], theme.void_bg[1], theme.void_bg[2], alpha),
             );
         } else {
-            fill_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, rgb_solid(theme.void_bg));
-            if theme.frame_style == FrameStyle::RyzoneHex {
-                draw_ryzone_cd_backdrop(&mut pixmap, w as f32, h as f32);
+            let cache_key = (w, h, theme.void_bg, theme.frame_style);
+            let mut cache = self.backdrop_cache.borrow_mut();
+            let hit = cache.as_ref().map_or(false, |c| c.key == cache_key);
+            if !hit {
+                let mut bg_pm = Pixmap::new(w, h).expect("valid pixmap size");
+                fill_rect(&mut bg_pm, 0.0, 0.0, w as f32, h as f32, rgb_solid(theme.void_bg));
+                if theme.frame_style == FrameStyle::RyzoneHex {
+                    draw_ryzone_cd_backdrop(&mut bg_pm, w as f32, h as f32);
+                }
+                *cache = Some(CachedBackdrop {
+                    key: cache_key,
+                    rgba: bg_pm.take(),
+                });
+            }
+            if let Some(ref cached) = *cache {
+                pixmap.data_mut().copy_from_slice(&cached.rgba);
             }
         }
 
@@ -2420,14 +2440,12 @@ impl DashboardRenderer {
 
     /// Encode canvas directly as upright JPEG (no 90° hardware rotation) for Web / MJPEG streaming.
     pub fn encode_jpeg_for_web(&self, canvas: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
-        let img = DynamicImage::ImageRgba8(canvas.clone());
-        let w = img.width() as u16;
-        let h = img.height() as u16;
-        let rgb = img.to_rgb8();
+        let w = canvas.width() as u16;
+        let h = canvas.height() as u16;
         let mut jpeg_bytes = Vec::with_capacity(64 * 1024);
         let mut enc = Encoder::new(&mut jpeg_bytes, quality.clamp(35, 95));
         enc.set_sampling_factor(SamplingFactor::F_2_2);
-        enc.encode(rgb.as_raw(), w, h, ColorType::Rgb)
+        enc.encode(canvas.as_raw(), w, h, ColorType::Rgba)
             .context("Web JPEG encoding failed")?;
         Ok(jpeg_bytes)
     }
