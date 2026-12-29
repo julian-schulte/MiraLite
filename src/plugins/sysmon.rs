@@ -25,7 +25,6 @@ pub struct SysmonCollector {
     last_gpu_poll: Instant,
     cached_cpu_temp: Option<f32>,
     cached_gpu: (Option<f32>, Option<f32>),
-    cached_state: Option<SysmonState>,
     cpu_history: Vec<f32>,
 }
 
@@ -45,21 +44,8 @@ impl SysmonCollector {
             last_gpu_poll: Instant::now() - Duration::from_secs(10),
             cached_cpu_temp: None,
             cached_gpu: (None, None),
-            cached_state: None,
             cpu_history: Vec::with_capacity(48),
         }
-    }
-
-    /// Returns `(state, refreshed)` throttled to 1 Hz so high-FPS render loops never hammer OS sensors.
-    pub fn sample_throttled(&mut self) -> (SysmonState, bool) {
-        if let Some(ref cached) = self.cached_state {
-            if self.last_sample.elapsed() < Duration::from_secs(1) {
-                return (cached.clone(), false);
-            }
-        }
-        let fresh = self.sample();
-        self.cached_state = Some(fresh.clone());
-        (fresh, true)
     }
 
     pub fn sample(&mut self) -> SysmonState {

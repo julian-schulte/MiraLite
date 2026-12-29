@@ -192,6 +192,7 @@ async fn handle_connection(
     viewers: Arc<AtomicUsize>,
     status: Arc<Mutex<WebServerStatus>>,
 ) {
+    let _ = stream.set_nodelay(true);
     let mut buf = vec![0u8; MAX_HTTP_REQ_BYTES];
     let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => n,
@@ -253,19 +254,22 @@ async fn handle_connection(
             }
 
             let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}\r\nCache-Control: no-store, no-cache\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}\r\nCache-Control: no-store, no-cache\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n--{MJPEG_BOUNDARY}\r\n"
             );
             if stream.write_all(hdr.as_bytes()).await.is_ok() {
+                let tail = format!("\r\n--{MJPEG_BOUNDARY}\r\n");
                 loop {
                     let jpg = frame_rx.borrow_and_update().clone();
                     if !jpg.is_empty() {
+                        // Trailing boundary after each JPEG forces Chrome to paint immediately without 1-frame lag
                         let part = format!(
-                            "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            "Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                             jpg.len()
                         );
                         if stream.write_all(part.as_bytes()).await.is_err()
                             || stream.write_all(&jpg).await.is_err()
-                            || stream.write_all(b"\r\n").await.is_err()
+                            || stream.write_all(tail.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
                         {
                             break;
                         }
