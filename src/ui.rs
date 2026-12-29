@@ -5409,6 +5409,7 @@ impl MiraApp {
             egui::ViewportId::from_hash_of("miralite_hdmi_display"),
             builder,
             |vctx, _class| {
+                vctx.request_repaint_after(Duration::from_millis(120));
                 if vctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                     close_requested = true;
                 }

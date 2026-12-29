@@ -5,13 +5,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MAX_SOURCE_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_GIF_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 pub struct BackgroundSource {
     loaded_path: Option<PathBuf>,
     loaded_size: (u32, u32),
     loaded_contain: bool,
-    frames: Vec<(RgbaImage, Duration)>,
+    frames: Vec<(Arc<RgbaImage>, Duration)>,
     frame_index: usize,
     last_advance: Instant,
 }
@@ -59,6 +63,18 @@ impl BackgroundSource {
         if !p.exists() || width == 0 || height == 0 {
             return;
         }
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.len() > MAX_SOURCE_IMAGE_BYTES {
+                tracing::warn!("Skipping oversized image ({} bytes): {}", meta.len(), p.display());
+                return;
+            }
+        }
+
+        let bytes_per_frame = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4)
+            .max(1);
+        let max_gif_frames = (MAX_GIF_MEMORY_BUDGET_BYTES / bytes_per_frame).clamp(1, 120);
 
         let is_gif = p
             .extension()
@@ -70,7 +86,7 @@ impl BackgroundSource {
             if let Ok(file) = File::open(&p) {
                 if let Ok(decoder) = GifDecoder::new(BufReader::new(file)) {
                     if let Ok(frames) = decoder.into_frames().collect_frames() {
-                        for f in frames.into_iter().take(120) {
+                        for f in frames.into_iter().take(max_gif_frames) {
                             let (num, den) = f.delay().numer_denom_ms();
                             let ms = if den == 0 { 100 } else { (num / den).max(33) };
                             let dyn_img = DynamicImage::ImageRgba8(f.into_buffer());
@@ -79,7 +95,7 @@ impl BackgroundSource {
                             } else {
                                 cover_resize(dyn_img, width, height)
                             };
-                            self.frames.push((rgba, Duration::from_millis(ms as u64)));
+                            self.frames.push((Arc::new(rgba), Duration::from_millis(ms as u64)));
                         }
                     }
                 }
@@ -90,14 +106,21 @@ impl BackgroundSource {
             } else {
                 cover_resize(img, width, height)
             };
-            self.frames.push((rgba, Duration::from_secs(3600)));
+            self.frames.push((Arc::new(rgba), Duration::from_secs(3600)));
         }
     }
 
     pub fn current_frame(&mut self) -> Option<&RgbaImage> {
-        if self.frames.is_empty() {
-            return None;
-        }
+        self.advance_if_due();
+        self.frames.get(self.frame_index).map(|(img, _)| img.as_ref())
+    }
+
+    pub fn current_frame_arc(&mut self) -> Option<Arc<RgbaImage>> {
+        self.advance_if_due();
+        self.frames.get(self.frame_index).map(|(img, _)| Arc::clone(img))
+    }
+
+    fn advance_if_due(&mut self) {
         if self.frames.len() > 1 {
             let delay = self.frames[self.frame_index].1;
             if self.last_advance.elapsed() >= delay {
@@ -105,7 +128,6 @@ impl BackgroundSource {
                 self.last_advance = Instant::now();
             }
         }
-        Some(&self.frames[self.frame_index].0)
     }
 
     pub fn current_frame_index(&self) -> usize {
@@ -127,7 +149,7 @@ impl WidgetImageStore {
         height: u32,
         contain: bool,
         used_keys: &mut HashSet<(PathBuf, u32, u32, bool)>,
-    ) -> Option<(RgbaImage, usize)> {
+    ) -> Option<(Arc<RgbaImage>, usize)> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -135,7 +157,7 @@ impl WidgetImageStore {
         used_keys.insert(key.clone());
         let src = self.entries.entry(key).or_default();
         src.ensure_loaded_with_fit(Some(path), width, height, contain);
-        let frame = src.current_frame()?.clone();
+        let frame = src.current_frame_arc()?;
         Some((frame, src.current_frame_index()))
     }
 

@@ -20,7 +20,7 @@ use plugins::background::{BackgroundSource, WidgetImageStore};
 use plugins::bambulab::{run_bambu_loop, BambuState};
 use plugins::clock::ClockState;
 use plugins::media::{poll_media, MediaState};
-use plugins::sysmon::SysmonCollector;
+use plugins::sysmon::{SysmonCollector, SysmonState};
 use plugins::weather::{fetch_weather, WeatherState};
 use plugins::wow::{WowCollector, WowState};
 use plugins::DashboardSnapshot;
@@ -102,6 +102,7 @@ fn main() -> Result<()> {
         ..Default::default()
     });
     let (wow_tx, wow_rx) = watch::channel(WowState::default());
+    let (sysmon_tx, sysmon_rx) = watch::channel(SysmonState::default());
     let preview: Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>> = Arc::new(Mutex::new(None));
     let status: Arc<Mutex<ConnectionStatus>> = Arc::new(Mutex::new(ConnectionStatus::default()));
     let web_status: Arc<Mutex<WebServerStatus>> = Arc::new(Mutex::new(WebServerStatus::default()));
@@ -218,6 +219,21 @@ fn main() -> Result<()> {
         });
     }
 
+    // Dedicated background sysmon thread so WMI temperature sensors & nvidia-smi NEVER stall rendering
+    {
+        let s_tx = sysmon_tx.clone();
+        std::thread::spawn(move || {
+            let mut collector = SysmonCollector::new();
+            loop {
+                let sample = collector.sample();
+                if s_tx.send(sample).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+
     // Dedicated render + display output thread
     let preview_w = Arc::clone(&preview);
     let status_w = Arc::clone(&status);
@@ -228,6 +244,7 @@ fn main() -> Result<()> {
     std::thread::spawn(move || {
         render_and_send_loop(
             cfg_r,
+            sysmon_rx,
             weather_rx,
             media_rx,
             bambu_rx,
@@ -400,6 +417,7 @@ fn build_demo_snapshot(cfg: &AppConfig, mut sysmon: plugins::sysmon::SysmonState
 #[allow(clippy::too_many_arguments)]
 fn render_and_send_loop(
     mut cfg_rx: watch::Receiver<AppConfig>,
+    mut sysmon_rx: watch::Receiver<SysmonState>,
     mut weather_rx: watch::Receiver<WeatherState>,
     mut media_rx: watch::Receiver<MediaState>,
     mut bambu_rx: watch::Receiver<BambuState>,
@@ -412,7 +430,6 @@ fn render_and_send_loop(
     carousel_skip: Arc<AtomicU64>,
 ) {
     let renderer = DashboardRenderer::new();
-    let mut sysmon = SysmonCollector::new();
     let mut bg = BackgroundSource::default();
     let mut widget_images = WidgetImageStore::default();
     let mut backend: Option<Box<dyn DisplayBackend>> = None;
@@ -505,7 +522,7 @@ fn render_and_send_loop(
 
         let _ = bg.current_frame();
         let bg_frame_idx = bg.current_frame_index();
-        let (sysmon_state, sysmon_refreshed) = sysmon.sample_throttled();
+        let sysmon_refreshed = sysmon_rx.has_changed().unwrap_or(false);
         let clock_now = ClockState::now();
         let weather_changed = weather_rx.has_changed().unwrap_or(false);
         let media_changed = media_rx.has_changed().unwrap_or(false);
@@ -526,6 +543,7 @@ fn render_and_send_loop(
             || widget_anim_sig != last_widget_anim_sig;
 
         let canvas = if needs_render {
+            let sysmon_state = sysmon_rx.borrow_and_update().clone();
             let snap = if cfg.general.demo_mode {
                 build_demo_snapshot(&cfg, sysmon_state)
             } else {

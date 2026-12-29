@@ -14,10 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 const MAX_HTTP_REQ_BYTES: usize = 4096;
 const MAX_CONCURRENT_VIEWERS: usize = 8;
+const MAX_TOTAL_CONNECTIONS: usize = 24;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MJPEG_BOUNDARY: &str = "miraliteframe";
 
 #[derive(Debug, Clone, Default)]
@@ -76,6 +78,7 @@ pub fn spawn_web_display_task(
 ) {
     tokio::spawn(async move {
         let active_viewers = Arc::new(AtomicUsize::new(0));
+        let conn_limit = Arc::new(Semaphore::new(MAX_TOTAL_CONNECTIONS));
         loop {
             let cfg = cfg_rx.borrow().clone();
             if cfg.device.model != DisplayModel::WebDisplay {
@@ -142,10 +145,15 @@ pub fn spawn_web_display_task(
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let rx = frame_rx.clone();
                                 let viewers = Arc::clone(&active_viewers);
                                 let st_ref = Arc::clone(&status);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_connection(stream, rx, viewers, st_ref).await;
                                 });
                             }
@@ -186,12 +194,27 @@ pub fn parse_get_path(req_bytes: &[u8]) -> Option<&str> {
     Some(raw_target.split('?').next().unwrap_or(raw_target))
 }
 
+async fn write_bounded(stream: &mut TcpStream, data: &[u8]) -> bool {
+    matches!(
+        tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(data)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn flush_bounded(stream: &mut TcpStream) -> bool {
+    matches!(
+        tokio::time::timeout(WRITE_TIMEOUT, stream.flush()).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     mut frame_rx: watch::Receiver<Arc<Vec<u8>>>,
     viewers: Arc<AtomicUsize>,
     status: Arc<Mutex<WebServerStatus>>,
 ) {
+    let _ = stream.set_nodelay(true);
     let mut buf = vec![0u8; MAX_HTTP_REQ_BYTES];
     let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => n,
@@ -199,9 +222,11 @@ async fn handle_connection(
     };
 
     let Some(path) = parse_get_path(&buf[..n]) else {
-        let _ = stream
-            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-            .await;
+        let _ = write_bounded(
+            &mut stream,
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
         return;
     };
 
@@ -209,43 +234,50 @@ async fn handle_connection(
         "/" | "/index.html" => {
             let body = VIEWER_HTML.as_bytes();
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = stream.write_all(header.as_bytes()).await;
-            let _ = stream.write_all(body).await;
+            if write_bounded(&mut stream, header.as_bytes()).await {
+                let _ = write_bounded(&mut stream, body).await;
+            }
         }
         "/health" => {
             let body = b"{\"ok\":true}";
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = stream.write_all(header.as_bytes()).await;
-            let _ = stream.write_all(body).await;
+            if write_bounded(&mut stream, header.as_bytes()).await {
+                let _ = write_bounded(&mut stream, body).await;
+            }
         }
         "/frame.jpg" => {
             let jpg = frame_rx.borrow().clone();
             if jpg.is_empty() {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                    .await;
+                let _ = write_bounded(
+                    &mut stream,
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
                 return;
             }
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                 jpg.len()
             );
-            let _ = stream.write_all(header.as_bytes()).await;
-            let _ = stream.write_all(&jpg).await;
+            if write_bounded(&mut stream, header.as_bytes()).await {
+                let _ = write_bounded(&mut stream, &jpg).await;
+            }
         }
         "/stream.mjpeg" => {
             let prev = viewers.fetch_add(1, Ordering::SeqCst);
             if prev >= MAX_CONCURRENT_VIEWERS {
                 viewers.fetch_sub(1, Ordering::SeqCst);
-                let _ = stream
-                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                    .await;
+                let _ = write_bounded(
+                    &mut stream,
+                    b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
                 return;
             }
             if let Ok(mut st) = status.lock() {
@@ -253,19 +285,22 @@ async fn handle_connection(
             }
 
             let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}\r\nCache-Control: no-store, no-cache\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}\r\nCache-Control: no-store, no-cache\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n--{MJPEG_BOUNDARY}\r\n"
             );
-            if stream.write_all(hdr.as_bytes()).await.is_ok() {
+            if write_bounded(&mut stream, hdr.as_bytes()).await {
+                let tail = format!("\r\n--{MJPEG_BOUNDARY}\r\n");
                 loop {
                     let jpg = frame_rx.borrow_and_update().clone();
                     if !jpg.is_empty() {
+                        // Trailing boundary after each JPEG forces Chrome to paint immediately without 1-frame lag
                         let part = format!(
-                            "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            "Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                             jpg.len()
                         );
-                        if stream.write_all(part.as_bytes()).await.is_err()
-                            || stream.write_all(&jpg).await.is_err()
-                            || stream.write_all(b"\r\n").await.is_err()
+                        if !write_bounded(&mut stream, part.as_bytes()).await
+                            || !write_bounded(&mut stream, &jpg).await
+                            || !write_bounded(&mut stream, tail.as_bytes()).await
+                            || !flush_bounded(&mut stream).await
                         {
                             break;
                         }
@@ -287,9 +322,11 @@ async fn handle_connection(
             }
         }
         _ => {
-            let _ = stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            let _ = write_bounded(
+                &mut stream,
+                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
         }
     }
 }

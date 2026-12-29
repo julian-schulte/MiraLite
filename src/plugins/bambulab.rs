@@ -208,6 +208,34 @@ impl ServerCertVerifier for LanSelfSignedVerifier {
     }
 }
 
+/// Validate that a Bambu Lab target host is strictly on the local private LAN (RFC1918 / RFC4193 / loopback / .local).
+/// Prevents sending printer credentials over unverified self-signed TLS to public internet hosts.
+pub fn is_private_lan_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private() || v4.is_loopback() || v4.is_link_local()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || ((v6.segments()[0] & 0xfe00) == 0xfc00) // ULA fc00::/7
+                    || ((v6.segments()[0] & 0xffc0) == 0xfe80) // link-local fe80::/10
+            }
+        };
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    lc == "localhost"
+        || (lc.ends_with(".local")
+            && lc.len() > 6
+            && lc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+}
+
 pub async fn run_bambu_loop(
     cfg: BambuConfig,
     tx: watch::Sender<BambuState>,
@@ -221,6 +249,17 @@ pub async fn run_bambu_loop(
     if !cfg.enabled || cfg.ip.trim().is_empty() || cfg.serial.trim().is_empty() || cfg.access_code.trim().is_empty() {
         state.connected = false;
         state.gcode_state = if cfg.enabled { "UNCONFIGURED".to_string() } else { "DISABLED".to_string() };
+        let _ = tx.send(state);
+        let _ = stop_rx.changed().await;
+        return;
+    }
+
+    if !is_private_lan_host(&cfg.ip) {
+        state.connected = false;
+        state.gcode_state = "BLOCKED".to_string();
+        state.last_error = Some(
+            "Security block: Bambu LAN MQTT only allows private LAN IPs (10.x / 172.16-31.x / 192.168.x) or .local hosts.".to_string(),
+        );
         let _ = tx.send(state);
         let _ = stop_rx.changed().await;
         return;
@@ -355,5 +394,17 @@ mod tests {
         assert_eq!(st.status_label(Language::En), "PRINTING");
         assert_eq!(st.status_label(Language::De), "DRUCKT");
         assert_eq!(st.format_remaining(), "47m");
+    }
+
+    #[test]
+    fn enforces_private_lan_only_for_bambu_self_signed_tls() {
+        assert!(is_private_lan_host("192.168.1.42"));
+        assert!(is_private_lan_host("10.0.0.15"));
+        assert!(is_private_lan_host("172.16.5.10"));
+        assert!(is_private_lan_host("127.0.0.1"));
+        assert!(is_private_lan_host("bambu-x2d.local"));
+        assert!(!is_private_lan_host("8.8.8.8"));
+        assert!(!is_private_lan_host("evil.example.com"));
+        assert!(!is_private_lan_host(""));
     }
 }
