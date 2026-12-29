@@ -169,7 +169,7 @@ pub fn build_revb_bitmap_header(x: u16, y: u16, ex: u16, ey: u16) -> [u8; 10] {
 pub fn encode_rgb565_le(img: &RgbaImage) -> Vec<u8> {
     let raw = img.as_raw();
     let mut out = Vec::with_capacity((raw.len() / 4) * 2);
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         let r = (px[0] as u16) >> 3;
         let g = (px[1] as u16) >> 2;
         let b = (px[2] as u16) >> 3;

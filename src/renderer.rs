@@ -14,6 +14,7 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
+use std::sync::Arc;
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
     RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
@@ -175,7 +176,7 @@ impl DashboardRenderer {
         snap: &DashboardSnapshot,
         bg_frame: Option<&RgbaImage>,
         page: &DashboardPage,
-        widget_frames: &HashMap<u64, RgbaImage>,
+        widget_frames: &HashMap<u64, Arc<RgbaImage>>,
         carousel_indicator: Option<(usize, usize)>,
     ) -> RgbaImage {
         self.render_page_animated(cfg, snap, bg_frame, page, widget_frames, carousel_indicator, 0.0)
@@ -188,7 +189,7 @@ impl DashboardRenderer {
         snap: &DashboardSnapshot,
         bg_frame: Option<&RgbaImage>,
         page: &DashboardPage,
-        widget_frames: &HashMap<u64, RgbaImage>,
+        widget_frames: &HashMap<u64, Arc<RgbaImage>>,
         carousel_indicator: Option<(usize, usize)>,
         anim_phase: f32,
     ) -> RgbaImage {
@@ -212,7 +213,7 @@ impl DashboardRenderer {
         snap: &DashboardSnapshot,
         bg_frame: Option<&RgbaImage>,
         page: &DashboardPage,
-        widget_frames: &HashMap<u64, RgbaImage>,
+        widget_frames: &HashMap<u64, Arc<RgbaImage>>,
         carousel_indicator: Option<(usize, usize)>,
         theme: &ThemeStyle,
         anim_phase: f32,
@@ -394,7 +395,7 @@ impl DashboardRenderer {
         cfg: &AppConfig,
         snap: &DashboardSnapshot,
         widgets: &[WidgetInstance],
-        widget_frames: &HashMap<u64, RgbaImage>,
+        widget_frames: &HashMap<u64, Arc<RgbaImage>>,
         theme: &ThemeStyle,
         anim_phase: f32,
     ) {
@@ -467,7 +468,7 @@ impl DashboardRenderer {
                     wh,
                     cfg,
                     inst,
-                    widget_frames.get(&inst.id),
+                    widget_frames.get(&inst.id).map(|f| f.as_ref()),
                     theme,
                 ),
                 WidgetKind::BambuLab => {
