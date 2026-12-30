@@ -6,6 +6,7 @@ mod i18n;
 mod plugins;
 mod profiles;
 mod renderer;
+mod secrets;
 mod themes;
 mod tray;
 mod ui;

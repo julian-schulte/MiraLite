@@ -117,6 +117,7 @@
     "bambu_ip_hint": "z. B. 192.168.1.42",
     "bambu_serial": "Seriennummer",
     "bambu_access_code": "LAN Access Code",
+    "bambu_keychain_badge": "OS-Schlüsselbund",
     "bambu_missing_fields": "IP, Seriennummer und Access Code eingeben, um zu verbinden.",
     "bambu_conn_note": "Verbindungshinweis: {{error}}",
     "wow_title": "World of Warcraft (Classic / Forever)",
