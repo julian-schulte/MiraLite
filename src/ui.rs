@@ -4630,13 +4630,24 @@ impl MiraApp {
                             egui::RichText::new(i18n::t(lang, "settings.bambu_access_code"))
                                 .color(TEXT_SECONDARY),
                         );
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.config.bambulab.access_code)
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.config.bambulab.access_code,
+                                    )
                                     .password(true)
                                     .desired_width(260.0),
-                            )
-                            .changed();
+                                )
+                                .changed();
+                            if crate::secrets::keychain_supported_on_platform() {
+                                status_badge(
+                                    ui,
+                                    ACCENT,
+                                    &i18n::t(lang, "settings.bambu_keychain_badge"),
+                                );
+                            }
+                        });
                         ui.end_row();
                     });
 

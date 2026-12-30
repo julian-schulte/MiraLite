@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::secrets;
 use anyhow::{bail, Context, Result};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -176,8 +177,7 @@ impl ProfileStore {
                 if !store.profiles.iter().any(|p| p.id == store.active_id) {
                     store.active_id = store.profiles[0].id.clone();
                 }
-                let cfg_path = store.profile_config_path(&store.active_id);
-                let cfg = AppConfig::load_from(&cfg_path);
+                let cfg = store.load_config_for(&store.active_id);
                 return (store, cfg);
             }
         }
@@ -194,6 +194,31 @@ impl ProfileStore {
         let _ = store.save_index();
         let _ = store.save_config_for(&store.active_id, &cfg);
         (store, cfg)
+    }
+
+    fn use_os_keychain(&self) -> bool {
+        match &self.base_dir {
+            None => true,
+            Some(dir) => dir == &AppConfig::config_dir(),
+        }
+    }
+
+    fn load_config_for(&self, id: &str) -> AppConfig {
+        let path = self.profile_config_path(id);
+        let mut cfg = AppConfig::load_from(&path);
+        if self.use_os_keychain() {
+            if let Some(secret) = secrets::load_bambu_access_code(id) {
+                cfg.bambulab.access_code = secret;
+            } else if !cfg.bambulab.access_code.trim().is_empty() {
+                // One-time transparent migration from legacy plaintext TOML into OS keychain
+                if secrets::store_bambu_access_code(id, &cfg.bambulab.access_code) {
+                    let mut scrubbed = cfg.clone();
+                    scrubbed.bambulab.access_code.clear();
+                    let _ = scrubbed.save_to(&path);
+                }
+            }
+        }
+        cfg
     }
 
     pub fn save_index(&self) -> Result<()> {
@@ -213,6 +238,12 @@ impl ProfileStore {
     pub fn save_config_for(&self, id: &str, cfg: &AppConfig) -> Result<()> {
         validate_profile_id(id)?;
         let path = self.profile_config_path(id);
+        if self.use_os_keychain() && secrets::store_bambu_access_code(id, &cfg.bambulab.access_code)
+        {
+            let mut to_disk = cfg.clone();
+            to_disk.bambulab.access_code.clear();
+            return to_disk.save_to(&path);
+        }
         cfg.save_to(&path)
     }
 
@@ -305,8 +336,7 @@ impl ProfileStore {
         let _ = self.save_active_config(current_cfg);
         self.active_id = target_id.to_string();
         self.save_index()?;
-        let path = self.profile_config_path(target_id);
-        Ok(AppConfig::load_from(&path))
+        Ok(self.load_config_for(target_id))
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<Option<AppConfig>> {
@@ -321,12 +351,14 @@ impl ProfileStore {
         if path.exists() {
             let _ = fs::remove_file(&path);
         }
+        if self.use_os_keychain() {
+            secrets::delete_bambu_access_code(id);
+        }
         self.profiles.remove(pos);
 
         let switched_cfg = if self.active_id == id {
             self.active_id = self.profiles[0].id.clone();
-            let next_path = self.profile_config_path(&self.active_id);
-            Some(AppConfig::load_from(&next_path))
+            Some(self.load_config_for(&self.active_id))
         } else {
             None
         };
